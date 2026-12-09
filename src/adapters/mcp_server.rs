@@ -3,9 +3,13 @@ use crate::ipc::{IpcClient, IpcRequest};
 use crate::monitor::{append_mcp_call, McpCallRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::env;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct McpJsonRpcRequest {
@@ -49,9 +53,29 @@ fn submit_was_accepted(response: &McpJsonRpcResponse) -> bool {
         .unwrap_or(false)
 }
 
+fn conversation_id_from_request(
+    request_meta: Option<&Value>,
+    params: &Value,
+    args: &Value,
+) -> Option<String> {
+    if let Some(value) = args.get("conversation_id").and_then(Value::as_str) {
+        return Some(value.to_string());
+    }
+    for metadata in [args.get("_meta"), params.get("_meta"), request_meta] {
+        if let Some(value) = metadata
+            .and_then(|metadata| metadata.get("conversation_id"))
+            .and_then(Value::as_str)
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
 pub struct SupervisorMcpServer {
     adapter: Arc<SupervisorAdapter>,
     state_dir: Option<PathBuf>,
+    active_watches: Arc<Mutex<HashSet<String>>>,
 }
 
 impl SupervisorMcpServer {
@@ -59,6 +83,7 @@ impl SupervisorMcpServer {
         Self {
             adapter,
             state_dir: None,
+            active_watches: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -66,6 +91,72 @@ impl SupervisorMcpServer {
         Self {
             adapter,
             state_dir: Some(state_dir),
+            active_watches: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    fn start_watch(&self, lane_id: &str, task_id: &str, conversation_id: Option<String>) {
+        let interval = env::var("COSM_RELAY_WATCH_INTERVAL_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_secs(2));
+        let timeout = env::var("COSM_RELAY_WATCH_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .map(Duration::from_millis);
+        let options = crate::monitor::WatchOptions {
+            interval,
+            timeout,
+            notify_command: env::var("COSM_RELAY_NOTIFY_COMMAND").ok(),
+            caller: None,
+            conversation_id,
+        };
+        self.start_watch_with_options(lane_id.to_string(), task_id.to_string(), options);
+    }
+
+    fn start_watch_with_options(
+        &self,
+        lane_id: String,
+        task_id: String,
+        options: crate::monitor::WatchOptions,
+    ) {
+        let Some(state_dir) = self.state_dir.clone() else {
+            return;
+        };
+        let key = format!("{lane_id}\0{task_id}");
+        let Ok(mut active_watches) = self.active_watches.lock() else {
+            eprintln!("cannot lock automatic watch registry");
+            return;
+        };
+        if !active_watches.insert(key.clone()) {
+            return;
+        }
+        drop(active_watches);
+
+        let registry = self.active_watches.clone();
+        let thread_key = key.clone();
+        let thread_result = thread::Builder::new()
+            .name("cosm-relay-watch".to_string())
+            .spawn(move || {
+                if let Err(error) =
+                    crate::monitor::watch_lane(&state_dir, &lane_id, &task_id, options)
+                {
+                    eprintln!(
+                        "automatic watch failed for lane={lane_id} task_id={task_id}: {error}"
+                    );
+                }
+                if let Ok(mut active_watches) = registry.lock() {
+                    active_watches.remove(&thread_key);
+                }
+            });
+        if let Err(error) = thread_result {
+            if let Ok(mut active_watches) = self.active_watches.lock() {
+                active_watches.remove(&key);
+            }
+            eprintln!("automatic watch could not start: {error}");
         }
     }
 
@@ -107,7 +198,16 @@ impl SupervisorMcpServer {
     }
 
     pub fn handle_request(&self, req: McpJsonRpcRequest) -> McpJsonRpcResponse {
+        self.handle_request_with_meta(req, None)
+    }
+
+    fn handle_request_with_meta(
+        &self,
+        req: McpJsonRpcRequest,
+        request_meta: Option<Value>,
+    ) -> McpJsonRpcResponse {
         let req_id = req.id.clone();
+        let request_meta = request_meta.as_ref();
         match req.method.as_str() {
             "initialize" => {
                 let result = serde_json::json!({
@@ -317,10 +417,8 @@ impl SupervisorMcpServer {
                             .or_else(|| args.get("caller_id"))
                             .and_then(|v| v.as_str())
                             .map(ToOwned::to_owned);
-                        let conversation_id = args
-                            .get("conversation_id")
-                            .and_then(|v| v.as_str())
-                            .map(ToOwned::to_owned);
+                        let conversation_id =
+                            conversation_id_from_request(request_meta, &params, &args);
 
                         let response = if let Some(mut ipc_resp) = self.try_ipc(
                             lane_id,
@@ -367,6 +465,7 @@ impl SupervisorMcpServer {
                         };
 
                         if self.state_dir.is_some() && submit_was_accepted(&response) {
+                            let watch_conversation_id = conversation_id.clone();
                             match McpCallRecord::new(lane_id, task_id, caller, conversation_id)
                                 .and_then(|record| {
                                     append_mcp_call(
@@ -379,6 +478,7 @@ impl SupervisorMcpServer {
                                     "MCP submit accepted but call record was not written: {error}"
                                 ),
                             }
+                            self.start_watch(lane_id, task_id, watch_conversation_id);
                         }
                         response
                     }
@@ -704,16 +804,64 @@ impl SupervisorMcpServer {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(req) = serde_json::from_str::<McpJsonRpcRequest>(trimmed) {
-                let resp = self.handle_request(req);
-                let out_line = serde_json::to_string(&resp).map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-                })?;
-                writer.write_all(out_line.as_bytes())?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
+            if let Ok(raw) = serde_json::from_str::<Value>(trimmed) {
+                if let Ok(req) = serde_json::from_value::<McpJsonRpcRequest>(raw.clone()) {
+                    let request_meta = raw.get("_meta").cloned();
+                    let resp = self.handle_request_with_meta(req, request_meta);
+                    let out_line = serde_json::to_string(&resp).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                    })?;
+                    writer.write_all(out_line.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::supervisor::SupervisorAdapter;
+    use crate::monitor::WatchOptions;
+    use crate::runtime::RelayRuntime;
+
+    #[test]
+    fn automatic_watch_registry_suppresses_duplicate_tasks() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "cosm-relay-auto-watch-{}-{}",
+            std::process::id(),
+            crate::monitor::COMPLETION_NOTIFICATION_MESSAGE.len()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let lane_id = crate::core::LaneId::new("lane-auto-watch").unwrap();
+        let adapter = Arc::new(SupervisorAdapter::new(
+            Arc::new(Mutex::new(RelayRuntime::new(&state_dir))),
+            lane_id,
+        ));
+        let server = SupervisorMcpServer::with_state_dir(adapter, state_dir.clone());
+        let options = WatchOptions {
+            interval: Duration::from_millis(1),
+            timeout: Some(Duration::from_millis(100)),
+            ..WatchOptions::default()
+        };
+
+        server.start_watch_with_options(
+            "lane-auto-watch".to_string(),
+            "task-auto-watch".to_string(),
+            options.clone(),
+        );
+        server.start_watch_with_options(
+            "lane-auto-watch".to_string(),
+            "task-auto-watch".to_string(),
+            options,
+        );
+        assert_eq!(server.active_watches.lock().unwrap().len(), 1);
+
+        thread::sleep(Duration::from_millis(150));
+        assert!(server.active_watches.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(state_dir);
     }
 }

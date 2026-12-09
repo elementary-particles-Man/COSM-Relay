@@ -3,6 +3,7 @@ use crate::core::envelope::Envelope;
 use crate::core::types::{LaneId, TaskId};
 use crate::ipc::{IpcClient, IpcRequest, IpcResponse};
 use serde::{Deserialize, Serialize};
+use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MCP_CALL_LOG_FILE: &str = "mcp-calls.jsonl";
+pub const COMPLETION_NOTIFICATION_MESSAGE: &str =
+    "MCPで投入した作業が完了したようなので、確認してください";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpCallRecord {
@@ -307,6 +310,8 @@ fn emit_once(
                 )))
             }
         }
+    } else if let Some(conversation_id) = conversation_id {
+        run_codex_queue_notifier(conversation_id, message)
     } else {
         let mut stdout = io::stdout().lock();
         stdout.write_all(message.as_bytes())?;
@@ -328,25 +333,60 @@ fn emit_once(
 }
 
 fn format_notification(
-    lane_id: &str,
-    task_id: &str,
-    status: &LaneStatusDto,
-    report: &GetReportResponse,
-    caller: Option<&str>,
-    conversation_id: Option<&str>,
+    _lane_id: &str,
+    _task_id: &str,
+    _status: &LaneStatusDto,
+    _report: &GetReportResponse,
+    _caller: Option<&str>,
+    _conversation_id: Option<&str>,
 ) -> String {
-    let mut message = format!(
-        "MCPで投入された作業が完了したようなので、確認してください。 lane={lane_id} task_id={task_id} phase={} report_id={}",
-        status.phase,
-        report.report_id.as_deref().unwrap_or("-")
-    );
-    if let Some(caller) = caller {
-        message.push_str(&format!(" caller={caller}"));
+    COMPLETION_NOTIFICATION_MESSAGE.to_string()
+}
+
+fn codex_binary() -> String {
+    if let Ok(value) = env::var("COSM_RELAY_CODEX_BIN") {
+        if !value.trim().is_empty() {
+            return value;
+        }
     }
-    if let Some(conversation_id) = conversation_id {
-        message.push_str(&format!(" conversation_id={conversation_id}"));
+    const DEFAULT_CODEX: &str = "/home/flux/.local/bin/codex";
+    if Path::new(DEFAULT_CODEX).is_file() {
+        DEFAULT_CODEX.to_string()
+    } else {
+        "codex".to_string()
     }
-    message
+}
+
+fn codex_queue_arguments(conversation_id: &str, message: &str) -> Vec<String> {
+    vec![
+        "queue".to_string(),
+        "--thread".to_string(),
+        conversation_id.to_string(),
+        "--message".to_string(),
+        message.to_string(),
+        "--resume".to_string(),
+    ]
+}
+
+fn run_codex_queue_notifier(conversation_id: &str, message: &str) -> io::Result<()> {
+    run_codex_queue_notifier_with_binary(&codex_binary(), conversation_id, message)
+}
+
+fn run_codex_queue_notifier_with_binary(
+    binary: &str,
+    conversation_id: &str,
+    message: &str,
+) -> io::Result<()> {
+    let status = Command::new(binary)
+        .args(codex_queue_arguments(conversation_id, message))
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "codex queue notifier exited with {status}"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -374,6 +414,52 @@ mod tests {
         assert!(!log.contains("payload"));
         let latest = latest_mcp_call(&state_dir, "lane-test", "task-test").unwrap();
         assert_eq!(latest, Some(record));
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn codex_queue_notifier_uses_conversation_and_exact_message() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "cosm-relay-codex-notifier-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let log_path = state_dir.join("args.txt");
+        let binary = state_dir.join("codex");
+        fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+
+        run_codex_queue_notifier_with_binary(
+            binary.to_str().unwrap(),
+            "conversation-001",
+            COMPLETION_NOTIFICATION_MESSAGE,
+        )
+        .unwrap();
+        let args: Vec<_> = fs::read_to_string(log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "queue",
+                "--thread",
+                "conversation-001",
+                "--message",
+                COMPLETION_NOTIFICATION_MESSAGE,
+                "--resume"
+            ]
+        );
         let _ = fs::remove_dir_all(state_dir);
     }
 }
