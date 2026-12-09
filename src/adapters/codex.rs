@@ -1,9 +1,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,7 +30,13 @@ pub struct TurnResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerRequestMessage {
-    pub id: u64,
+    pub id: Value, // numeric or string JSON-RPC id
+    pub method: String,
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationMessage {
     pub method: String,
     pub params: Value,
 }
@@ -39,6 +50,8 @@ pub enum CodexAdapterError {
     MissingField(String),
     TurnFailed { turn_id: String, message: String },
     TurnInterrupted { turn_id: String },
+    Timeout(String),
+    Internal(String),
 }
 
 impl fmt::Display for CodexAdapterError {
@@ -59,6 +72,8 @@ impl fmt::Display for CodexAdapterError {
             CodexAdapterError::TurnInterrupted { turn_id } => {
                 write!(f, "Turn {} was interrupted", turn_id)
             }
+            CodexAdapterError::Timeout(msg) => write!(f, "Timeout: {}", msg),
+            CodexAdapterError::Internal(msg) => write!(f, "Internal error: {}", msg),
         }
     }
 }
@@ -80,7 +95,7 @@ impl From<serde_json::Error> for CodexAdapterError {
 #[derive(Debug, Serialize, Deserialize)]
 struct JsonRpcRequest<T> {
     jsonrpc: String,
-    id: u64,
+    id: Value,
     method: String,
     params: T,
 }
@@ -92,28 +107,29 @@ struct JsonRpcNotification<T> {
     params: T,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct JsonRpcResponse<T> {
-    #[serde(default)]
-    jsonrpc: Option<String>,
-    id: Option<u64>,
-    result: Option<T>,
-    error: Option<JsonRpcErrorObj>,
-}
+type PendingResponseSender = Sender<Result<Value, CodexAdapterError>>;
+type PendingResponsesMap = Arc<Mutex<HashMap<String, PendingResponseSender>>>;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct JsonRpcErrorObj {
-    code: i64,
-    message: String,
-    data: Option<Value>,
-}
+pub const MAX_PENDING_SERVER_REQUESTS: usize = 256;
+pub const MAX_PENDING_NOTIFICATIONS: usize = 1024;
 
+/// Codex App Server client with a unified background reader thread.
+/// Handles client requests, server-initiated requests, and notifications deterministically without interleaving.
 pub struct CodexAppServerClient {
     child: Child,
-    stdin: ChildStdin,
-    reader: BufReader<ChildStdout>,
+    stdin: Arc<Mutex<ChildStdin>>,
     next_id: AtomicU64,
-    buffered_server_requests: Vec<ServerRequestMessage>,
+    running: Arc<AtomicBool>,
+    reader_handle: Option<JoinHandle<()>>,
+    queue_overflow: Arc<AtomicBool>,
+
+    // Channels & queues
+    pending_responses: PendingResponsesMap,
+    server_requests_queue: Arc<Mutex<VecDeque<ServerRequestMessage>>>,
+    server_requests_notifier: Arc<Mutex<Vec<Sender<ServerRequestMessage>>>>,
+    #[allow(dead_code)]
+    notifications_queue: Arc<Mutex<VecDeque<NotificationMessage>>>,
+    notifications_notifier: Arc<Mutex<Vec<Sender<NotificationMessage>>>>,
 }
 
 impl CodexAppServerClient {
@@ -132,23 +148,244 @@ impl CodexAppServerClient {
         let stdout = child.stdout.take().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Failed to capture stdout")
         })?;
-        let reader = BufReader::new(stdout);
+
+        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let running = Arc::new(AtomicBool::new(true));
+        let running_clone = running.clone();
+        let queue_overflow = Arc::new(AtomicBool::new(false));
+        let queue_overflow_clone = queue_overflow.clone();
+
+        let pending_responses: PendingResponsesMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_responses_clone = pending_responses.clone();
+
+        let server_requests_queue: Arc<Mutex<VecDeque<ServerRequestMessage>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let server_requests_queue_clone = server_requests_queue.clone();
+
+        let server_requests_notifier: Arc<Mutex<Vec<Sender<ServerRequestMessage>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let server_requests_notifier_clone = server_requests_notifier.clone();
+
+        let notifications_queue: Arc<Mutex<VecDeque<NotificationMessage>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let notifications_queue_clone = notifications_queue.clone();
+
+        let notifications_notifier: Arc<Mutex<Vec<Sender<NotificationMessage>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let notifications_notifier_clone = notifications_notifier.clone();
+
+        let reader_handle = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = String::new();
+
+            while running_clone.load(Ordering::Relaxed) {
+                line_buf.clear();
+                match reader.read_line(&mut line_buf) {
+                    Ok(0) => {
+                        // EOF
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line_buf.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+
+                        let val: Value = match serde_json::from_str(trimmed) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                // Non-json line (e.g. log output), ignore
+                                continue;
+                            }
+                        };
+
+                        let id_val = val.get("id").cloned();
+                        let method_val = val
+                            .get("method")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+
+                        // Classification:
+                        // 1. Response to client request: has id AND (result is present OR error is present) AND method is None
+                        // 2. Server-initiated request: has id AND method is present
+                        // 3. Notification: id is None AND method is present
+                        if let Some(id) = id_val {
+                            if let Some(method) = method_val {
+                                // Server-initiated request!
+                                let sreq = ServerRequestMessage {
+                                    id,
+                                    method,
+                                    params: val.get("params").cloned().unwrap_or(Value::Null),
+                                };
+
+                                {
+                                    let mut q = server_requests_queue_clone.lock().unwrap();
+                                    if q.len() >= MAX_PENDING_SERVER_REQUESTS {
+                                        // P0-01-C3: Never silently drop essential approval/turn events!
+                                        // Flag communication error and refuse overflow
+                                        queue_overflow_clone.store(true, Ordering::SeqCst);
+                                    } else {
+                                        q.push_back(sreq.clone());
+                                    }
+                                }
+
+                                {
+                                    let mut notifs = server_requests_notifier_clone.lock().unwrap();
+                                    notifs.retain(|tx| tx.send(sreq.clone()).is_ok());
+                                }
+                            } else {
+                                // Client request response!
+                                let id_str = match &id {
+                                    Value::Number(n) => n.to_string(),
+                                    Value::String(s) => s.clone(),
+                                    _ => id.to_string(),
+                                };
+
+                                let tx_opt = {
+                                    let mut map = pending_responses_clone.lock().unwrap();
+                                    map.remove(&id_str)
+                                };
+
+                                if let Some(tx) = tx_opt {
+                                    if let Some(err_val) = val.get("error") {
+                                        let code = err_val
+                                            .get("code")
+                                            .and_then(|c| c.as_i64())
+                                            .unwrap_or(-1);
+                                        let msg = err_val
+                                            .get("message")
+                                            .and_then(|m| m.as_str())
+                                            .unwrap_or("unknown error")
+                                            .to_string();
+                                        let _ = tx.send(Err(CodexAdapterError::Rpc {
+                                            code,
+                                            message: msg,
+                                        }));
+                                    } else {
+                                        let res = val.get("result").cloned().unwrap_or(Value::Null);
+                                        let _ = tx.send(Ok(res));
+                                    }
+                                }
+                            }
+                        } else if let Some(method) = method_val {
+                            // Notification!
+                            let notif = NotificationMessage {
+                                method,
+                                params: val.get("params").cloned().unwrap_or(Value::Null),
+                            };
+
+                            {
+                                let mut q = notifications_queue_clone.lock().unwrap();
+                                if q.len() >= MAX_PENDING_NOTIFICATIONS {
+                                    // P0-01-C3: Never silently drop essential events!
+                                    queue_overflow_clone.store(true, Ordering::SeqCst);
+                                } else {
+                                    q.push_back(notif.clone());
+                                }
+                            }
+
+                            {
+                                let mut notifs = notifications_notifier_clone.lock().unwrap();
+                                notifs.retain(|tx| tx.send(notif.clone()).is_ok());
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        break;
+                    }
+                }
+            }
+        });
 
         Ok(Self {
             child,
-            stdin,
-            reader,
+            stdin: stdin_arc,
             next_id: AtomicU64::new(1),
-            buffered_server_requests: Vec::new(),
+            running,
+            reader_handle: Some(reader_handle),
+            pending_responses,
+            server_requests_queue,
+            server_requests_notifier,
+            notifications_queue,
+            notifications_notifier,
+            queue_overflow,
         })
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn has_queue_overflow(&self) -> bool {
+        self.queue_overflow.load(Ordering::SeqCst)
     }
 
     fn next_request_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::SeqCst)
     }
 
-    pub fn pop_server_request(&mut self) -> Option<ServerRequestMessage> {
-        self.buffered_server_requests.pop()
+    pub fn pop_server_request(&self) -> Option<ServerRequestMessage> {
+        let mut q = self.server_requests_queue.lock().unwrap();
+        q.pop_front()
+    }
+
+    pub fn pending_server_requests(&self) -> Vec<ServerRequestMessage> {
+        let q = self.server_requests_queue.lock().unwrap();
+        q.iter().cloned().collect()
+    }
+
+    pub fn subscribe_server_requests(&self) -> Receiver<ServerRequestMessage> {
+        let (tx, rx) = channel();
+        let mut notifs = self.server_requests_notifier.lock().unwrap();
+        notifs.push(tx);
+        rx
+    }
+
+    pub fn subscribe_notifications(&self) -> Receiver<NotificationMessage> {
+        let (tx, rx) = channel();
+        let mut notifs = self.notifications_notifier.lock().unwrap();
+        notifs.push(tx);
+        rx
+    }
+
+    pub fn send_response(&self, id: &Value, result: Value) -> Result<(), CodexAdapterError> {
+        let resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result
+        });
+        let line = serde_json::to_string(&resp)?;
+        let mut stdin = self.stdin.lock().unwrap();
+        stdin.write_all(line.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    pub fn send_error_response(
+        &self,
+        id: &Value,
+        code: i64,
+        message: &str,
+    ) -> Result<(), CodexAdapterError> {
+        let resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message
+            }
+        });
+        let line = serde_json::to_string(&resp)?;
+        let mut stdin = self.stdin.lock().unwrap();
+        stdin.write_all(line.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
     }
 
     pub fn send_request<P: Serialize, R: for<'de> Deserialize<'de>>(
@@ -156,63 +393,49 @@ impl CodexAppServerClient {
         method: &str,
         params: P,
     ) -> Result<R, CodexAdapterError> {
-        let req_id = self.next_request_id();
+        let req_id_num = self.next_request_id();
+        let id_val = Value::Number(req_id_num.into());
+        let id_str = req_id_num.to_string();
+
+        let (tx, rx) = channel();
+        {
+            let mut map = self.pending_responses.lock().unwrap();
+            map.insert(id_str.clone(), tx);
+        }
+
         let req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
-            id: req_id,
+            id: id_val,
             method: method.to_string(),
             params,
         };
         let line = serde_json::to_string(&req)?;
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()?;
 
-        // Wait for response matching req_id
-        let mut resp_line = String::new();
-        loop {
-            resp_line.clear();
-            let bytes_read = self.reader.read_line(&mut resp_line)?;
-            if bytes_read == 0 {
-                return Err(CodexAdapterError::ProcessTerminated);
+        {
+            let mut stdin = self.stdin.lock().unwrap();
+            stdin.write_all(line.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
+        }
+
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(val)) => {
+                let res: R = serde_json::from_value(val)?;
+                Ok(res)
             }
-            let trimmed = resp_line.trim();
-            if trimmed.is_empty() {
-                continue;
+            Ok(Err(e)) => Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let mut map = self.pending_responses.lock().unwrap();
+                map.remove(&id_str);
+                Err(CodexAdapterError::Timeout(format!(
+                    "Request {} timed out",
+                    method
+                )))
             }
-
-            let val: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(_) => continue, // non-json stdout or log lines ignored
-            };
-
-            // Check if server issued a request/approval requirement
-            if let (Some(id), Some(meth)) = (
-                val.get("id").and_then(|v| v.as_u64()),
-                val.get("method").and_then(|v| v.as_str()),
-            ) {
-                self.buffered_server_requests.push(ServerRequestMessage {
-                    id,
-                    method: meth.to_string(),
-                    params: val.get("params").cloned().unwrap_or(Value::Null),
-                });
-                continue;
-            }
-
-            if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
-                if id == req_id {
-                    let resp: JsonRpcResponse<R> = serde_json::from_value(val)?;
-                    if let Some(err) = resp.error {
-                        return Err(CodexAdapterError::Rpc {
-                            code: err.code,
-                            message: err.message,
-                        });
-                    }
-                    if let Some(res) = resp.result {
-                        return Ok(res);
-                    }
-                    return Err(CodexAdapterError::MissingField("result".to_string()));
-                }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let mut map = self.pending_responses.lock().unwrap();
+                map.remove(&id_str);
+                Err(CodexAdapterError::ProcessTerminated)
             }
         }
     }
@@ -228,9 +451,10 @@ impl CodexAppServerClient {
             params,
         };
         let line = serde_json::to_string(&notif)?;
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()?;
+        let mut stdin = self.stdin.lock().unwrap();
+        stdin.write_all(line.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
         Ok(())
     }
 
@@ -239,7 +463,7 @@ impl CodexAppServerClient {
             "initialize",
             serde_json::json!({
                 "clientInfo": {
-                    "name": "TUFF-Relay",
+                    "name": "COSM-Relay",
                     "version": "0.1.0"
                 },
                 "capabilities": {}
@@ -327,47 +551,32 @@ impl CodexAppServerClient {
     }
 
     /// Reads events until `turn/completed` for target `turn_id` is encountered.
-    /// Distinguishes between completed, failed, and interrupted status.
-    /// Extracts the final assistant message text and returns a structured `TurnResult`.
+    /// Uses receiver subscriptions for non-blocking notification handling while allowing Server Requests to be serviced concurrently.
     pub fn wait_turn_completion(
         &mut self,
         target_turn_id: &str,
     ) -> Result<TurnResult, CodexAdapterError> {
+        let notif_rx = self.subscribe_notifications();
         let mut collected_text = String::new();
-        let mut resp_line = String::new();
 
         loop {
-            resp_line.clear();
-            let bytes_read = self.reader.read_line(&mut resp_line)?;
-            if bytes_read == 0 {
+            // Check if process exited or queue overflow occurred
+            if !self.is_alive() {
                 return Err(CodexAdapterError::ProcessTerminated);
             }
-            let trimmed = resp_line.trim();
-            if trimmed.is_empty() {
-                continue;
+            if self.queue_overflow.load(Ordering::SeqCst) {
+                return Err(CodexAdapterError::Internal(
+                    "Queue overflow: essential events cannot be buffered, entering Reconcile"
+                        .to_string(),
+                ));
             }
 
-            let val: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
+            match notif_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(notif) => {
+                    let method = notif.method.as_str();
+                    let params = &notif.params;
 
-            // Capture server requests (e.g. approval) while waiting for turn
-            if let (Some(id), Some(meth)) = (
-                val.get("id").and_then(|v| v.as_u64()),
-                val.get("method").and_then(|v| v.as_str()),
-            ) {
-                self.buffered_server_requests.push(ServerRequestMessage {
-                    id,
-                    method: meth.to_string(),
-                    params: val.get("params").cloned().unwrap_or(Value::Null),
-                });
-                continue;
-            }
-
-            if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
-                if method == "item/added" || method == "item/completed" {
-                    if let Some(params) = val.get("params") {
+                    if method == "item/added" || method == "item/completed" {
                         if let Some(item) = params.get("item") {
                             let item_type = item.get("type").and_then(|v| v.as_str());
                             if item_type == Some("agent_message")
@@ -380,9 +589,7 @@ impl CodexAppServerClient {
                                 }
                             }
                         }
-                    }
-                } else if method == "turn/completed" {
-                    if let Some(params) = val.get("params") {
+                    } else if method == "turn/completed" {
                         let turn_obj = params.get("turn");
                         let turn_id = turn_obj
                             .and_then(|t| t.get("id"))
@@ -403,17 +610,13 @@ impl CodexAppServerClient {
                                 other => TurnExecutionStatus::Unknown(other.to_string()),
                             };
 
-                            // Check if turn ended in failure or interrupt
                             match status {
-                                TurnExecutionStatus::Failed => {
-                                    let err_msg = turn_obj
-                                        .and_then(|t| t.get("error"))
-                                        .and_then(|e| e.get("message"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Unknown error");
-                                    return Err(CodexAdapterError::TurnFailed {
+                                TurnExecutionStatus::Completed => {
+                                    return Ok(TurnResult {
                                         turn_id: target_turn_id.to_string(),
-                                        message: err_msg.to_string(),
+                                        status,
+                                        report_text: collected_text,
+                                        raw_response: params.clone(),
                                     });
                                 }
                                 TurnExecutionStatus::Interrupted => {
@@ -421,17 +624,23 @@ impl CodexAppServerClient {
                                         turn_id: target_turn_id.to_string(),
                                     });
                                 }
-                                _ => {
-                                    return Ok(TurnResult {
+                                TurnExecutionStatus::Failed => {
+                                    return Err(CodexAdapterError::TurnFailed {
                                         turn_id: target_turn_id.to_string(),
-                                        status,
-                                        report_text: collected_text,
-                                        raw_response: val,
+                                        message: format!("{:?}", params),
                                     });
                                 }
+                                _ => {}
                             }
                         }
                     }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // tick, check if child still alive
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(CodexAdapterError::ProcessTerminated);
                 }
             }
         }
@@ -440,7 +649,11 @@ impl CodexAppServerClient {
 
 impl Drop for CodexAppServerClient {
     fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(h) = self.reader_handle.take() {
+            let _ = h.join();
+        }
     }
 }

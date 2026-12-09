@@ -1,6 +1,6 @@
 use std::fs;
-use tuff_relay::core::*;
-use tuff_relay::runtime::{LaneConfig, RelayRuntime};
+use cosm_relay::core::*;
+use cosm_relay::runtime::{LaneConfig, RelayRuntime};
 
 #[allow(clippy::too_many_arguments)]
 fn make_envelope(

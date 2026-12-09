@@ -1,9 +1,9 @@
 use std::fs;
 use std::sync::{Arc, Mutex};
-use tuff_relay::adapters::mcp_server::{McpJsonRpcRequest, SupervisorMcpServer};
-use tuff_relay::adapters::supervisor::SupervisorAdapter;
-use tuff_relay::core::*;
-use tuff_relay::runtime::{LaneConfig, RelayRuntime};
+use cosm_relay::adapters::mcp_server::{McpJsonRpcRequest, SupervisorMcpServer};
+use cosm_relay::adapters::supervisor::SupervisorAdapter;
+use cosm_relay::core::*;
+use cosm_relay::runtime::{LaneConfig, RelayRuntime};
 
 #[test]
 fn test_supervisor_mcp_server_protocol() {
@@ -62,7 +62,25 @@ fn test_supervisor_mcp_server_protocol() {
         .and_then(|t| t.as_array())
         .cloned()
         .unwrap();
-    assert_eq!(tools.len(), 4);
+    let tool_names: std::collections::HashSet<_> = tools
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
+        .collect();
+    for expected in [
+        "status",
+        "submit",
+        "get_report",
+        "ack",
+        "pause",
+        "resume",
+        "interrupt",
+        "cancel",
+        "reconcile",
+        "diagnose",
+        "get_alerts",
+    ] {
+        assert!(tool_names.contains(expected), "missing MCP tool {expected}");
+    }
 
     // 3. Status tool call
     let status_req = McpJsonRpcRequest {
@@ -78,6 +96,22 @@ fn test_supervisor_mcp_server_protocol() {
     };
     let status_resp = server.handle_request(status_req);
     assert!(status_resp.result.is_some());
+
+    // 4. Interrupt tool call
+    let interrupt_req = McpJsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(serde_json::json!(4)),
+        method: "tools/call".to_string(),
+        params: Some(serde_json::json!({
+            "name": "interrupt",
+            "arguments": {
+                "lane_id": "lane-mcp-01",
+                "reason": "Test interrupt"
+            }
+        })),
+    };
+    let interrupt_resp = server.handle_request(interrupt_req);
+    assert!(interrupt_resp.result.is_some());
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

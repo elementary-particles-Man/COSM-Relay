@@ -18,11 +18,11 @@ The Site registers 5 Model Context Protocol tools. Each maps directly to an auth
 - **HTTP Method & Path**: `GET /status?lane_id={lane_id}`
 - **Headers**: `Authorization: Bearer <SECRET_TOKEN>`
 - **Query Parameters**:
-  - `lane_id` (string, required): Registered lane identifier (e.g. `"tuff-relay"`).
+  - `lane_id` (string, required): Registered lane identifier (e.g. `"cosm-relay"`).
 - **Response Format (200 OK)**:
   ```json
   {
-    "lane_id": "tuff-relay",
+    "lane_id": "cosm-relay",
     "phase": "WaitTask",
     "binding_epoch": 1,
     "active_task": null,
@@ -38,7 +38,7 @@ The Site registers 5 Model Context Protocol tools. Each maps directly to an auth
 - **Request Body**:
   ```json
   {
-    "lane_id": "tuff-relay",
+    "lane_id": "cosm-relay",
     "task_id": "TASK-20261127-001",
     "payload_json": "{\"prompt\":\"Execute task...\"}",
     "in_reply_to": null
@@ -74,7 +74,7 @@ The Site registers 5 Model Context Protocol tools. Each maps directly to an auth
 - **Request Body**:
   ```json
   {
-    "lane_id": "tuff-relay",
+    "lane_id": "cosm-relay",
     "report_id": "rep-01a218df-1892-7d10-9b81-6a7353ca00b5"
   }
   ```
@@ -92,7 +92,7 @@ The Site registers 5 Model Context Protocol tools. Each maps directly to an auth
 - **Request Body**:
   ```json
   {
-    "lane_id": "tuff-relay"
+    "lane_id": "cosm-relay"
   }
   ```
 - **Response Format (200 OK)**:
@@ -110,13 +110,13 @@ The Site registers 5 Model Context Protocol tools. Each maps directly to an auth
 ### Step 1: Start Local Runner in Secure Daemon Mode
 On the local machine, launch the release binary:
 ```bash
-target/release/tuff-relay serve --lane tuff-relay --bind 127.0.0.1:18888 --token "$RELAY_AUTH_TOKEN"
+target/release/cosm-relay serve --lane cosm-relay --bind 127.0.0.1:18888 --token "$RELAY_AUTH_TOKEN"
 ```
 Verify the output confirms:
 ```text
 HTTP Gateway listening on 127.0.0.1:18888
-IPC Server listening on "/.../ipc/tuff-relay.sock"
-COSM-Relay daemon running for lane tuff-relay (PID: ...)
+IPC Server listening on "/.../ipc/cosm-relay.sock"
+COSM-Relay daemon running for lane cosm-relay (PID: ...)
 READY
 ```
 
@@ -127,11 +127,11 @@ In your ChatGPT conversation (or a dedicated integration session):
 ```
 
 ### Step 3: Configure MCP Tools
-Copy and paste the exact contents of [`SITE_PROMPT.txt`](file:///mnt/thpdoc/Develop/TUFF-Relay/SITE_PROMPT.txt) into the conversation with `@Sites`.
+Copy and paste the exact contents of [`SITE_PROMPT.txt`](file:///mnt/thpdoc/Develop/COSM-Relay/SITE_PROMPT.txt) into the conversation with `@Sites`.
 
 ### Step 4: Test in Private Site Preview
 In the private interactive preview of the Site:
-1. Execute `status` for `tuff-relay` -> verify mock/live status response.
+1. Execute `status` for `cosm-relay` -> verify mock/live status response.
 2. Confirm parameter validation works as expected.
 
 ### Step 5: Connect Outbound Transport & Publish

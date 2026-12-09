@@ -1,0 +1,31 @@
+@Sites Create a new site named "COSM-Relay-Status-Bridge" with the following Model Context Protocol (MCP) configuration:
+
+### Operational Mode & Security Rules:
+- **Private Access**: Personal / workspace-internal access only.
+- **Scope**: Status-only monitoring. No write capabilities (submit, ack, finish) are permitted on this bridge.
+- **Server-Side Secret Management**: Store the authorization token in the site's server-side environment variables or secret settings under the key `RELAY_AUTH_TOKEN`. NEVER expose secrets in client-side HTML, JavaScript, or public logs.
+- **Execution Mode Labeling**: Every response must explicitly include: `"execution_mode": "live"`.
+- **Blocked State**: If the backend server URL or authentication header is not configured, immediately return:
+  `{"status": "BLOCKED", "reason": "COSM-Relay status bridge HTTPS endpoint or authentication token is not configured."}`
+- **No Mock Fallback**: Do not fabricate or simulate responses; return only verified upstream data from the relay daemon.
+
+---
+
+### Tool Definition:
+
+1. status:
+   - annotation: read-only
+   - description: "Query current phase, epoch, active task, pending report, and pause status for the registered PoC lane."
+   - parameters:
+     - lane_id (string, required): Registered lane identifier. Must be "poc-fastpath-007".
+   - mapping:
+     - method: GET
+     - path: /status?lane_id={lane_id}
+     - headers:
+       - Authorization: Bearer ${RELAY_AUTH_TOKEN}
+
+---
+
+### Backend Connection Details for Site Settings:
+- **Target URL**: https://algorithms-reflected-agency-clay.trycloudflare.com
+- **Authentication**: Bearer Token (retrieve locally via `cat /tmp/cosm-poc-fastpath-007/relay_token.secret`)

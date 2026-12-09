@@ -1,0 +1,74 @@
+@Sites Update the site "COSM-Relay-Status-Bridge" with the following 4 Model Context Protocol (MCP) tools for lane "poc-fastpath-007":
+
+### Operational Rules & Security Boundaries:
+- **Scope**: Dedicated to lane "poc-fastpath-007" for manual creation and monitoring tasks.
+- **Backend URL**: https://homeland-enhancement-living-offline.trycloudflare.com
+- **Authentication**: Bearer token via server-side environment secret `${RELAY_AUTH_TOKEN}`.
+- **Execution Mode**: Every response must include `"execution_mode": "live"`.
+- **No Fabrication**: Return actual responses from the relay without simulation.
+
+---
+
+### Tool Definitions:
+
+1. status:
+   - annotation: read-only
+   - description: "Query current phase, epoch, active task, pending report, and pause status for lane poc-fastpath-007."
+   - parameters:
+     - lane_id (string, required): Must be "poc-fastpath-007".
+   - mapping:
+     - method: GET
+     - path: /status?lane_id={lane_id}
+     - headers:
+       - Authorization: Bearer ${RELAY_AUTH_TOKEN}
+
+2. submit:
+   - annotation: write
+   - description: "Submit a new task JSON payload to lane poc-fastpath-007."
+   - parameters:
+     - lane_id (string, required): Must be "poc-fastpath-007".
+     - task_id (string, required): Unique task ID (e.g. "MANUAL-001").
+     - payload_json (string, required): JSON string containing task prompt and specifications.
+     - in_reply_to (string, optional): Previous report message ID if responding to decision request.
+   - mapping:
+     - method: POST
+     - path: /submit
+     - headers:
+       - Authorization: Bearer ${RELAY_AUTH_TOKEN}
+       - Content-Type: application/json
+     - body:
+       {
+         "lane_id": "{lane_id}",
+         "task_id": "{task_id}",
+         "payload_json": "{payload_json}",
+         "in_reply_to": "{in_reply_to}"
+       }
+
+3. get_report:
+   - annotation: read-only
+   - description: "Retrieve the pending worker report for lane poc-fastpath-007 when ready."
+   - parameters:
+     - lane_id (string, required): Must be "poc-fastpath-007".
+   - mapping:
+     - method: GET
+     - path: /report?lane_id={lane_id}
+     - headers:
+       - Authorization: Bearer ${RELAY_AUTH_TOKEN}
+
+4. ack:
+   - annotation: write
+   - description: "Acknowledge receipt of a completed or decision-required report for lane poc-fastpath-007."
+   - parameters:
+     - lane_id (string, required): Must be "poc-fastpath-007".
+     - report_id (string, required): Message ID of the report being acknowledged.
+   - mapping:
+     - method: POST
+     - path: /ack
+     - headers:
+       - Authorization: Bearer ${RELAY_AUTH_TOKEN}
+       - Content-Type: application/json
+     - body:
+       {
+         "lane_id": "{lane_id}",
+         "report_id": "{report_id}"
+       }

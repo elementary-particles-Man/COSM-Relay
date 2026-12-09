@@ -3,24 +3,24 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
-use tuff_relay::adapters::http_gateway::HttpGateway;
-use tuff_relay::adapters::mcp_server::SupervisorMcpServer;
-use tuff_relay::adapters::supervisor::SupervisorAdapter;
-use tuff_relay::core::*;
-use tuff_relay::ipc::{IpcRequest, IpcResponse, IpcServer};
-use tuff_relay::runtime::LaneDriver;
-use tuff_relay::{LaneConfig, RelayRuntime};
+use cosm_relay::adapters::http_gateway::HttpGateway;
+use cosm_relay::adapters::mcp_server::SupervisorMcpServer;
+use cosm_relay::adapters::supervisor::SupervisorAdapter;
+use cosm_relay::core::*;
+use cosm_relay::ipc::{IpcRequest, IpcResponse, IpcServer};
+use cosm_relay::runtime::LaneDriver;
+use cosm_relay::{LaneConfig, RelayRuntime};
 
 fn print_usage() {
     println!("COSM-Relay Operator CLI & Server v0.1.0");
     println!("Usage:");
-    println!("  tuff-relay doctor");
-    println!("  tuff-relay status [--json]");
-    println!("  tuff-relay serve --lane <lane-id> [--bind <ip:port>] [--token <secret>] [--stdio-worker]");
-    println!("  tuff-relay mcp-server --lane <lane-id>");
-    println!("  tuff-relay pause --lane <lane-id>");
-    println!("  tuff-relay resume --lane <lane-id>");
-    println!("  tuff-relay stop --lane <lane-id>");
+    println!("  cosm-relay doctor");
+    println!("  cosm-relay status [--json]");
+    println!("  cosm-relay serve --lane <lane-id> [--bind <ip:port>] [--token <secret>] [--stdio-worker]");
+    println!("  cosm-relay mcp-server --lane <lane-id>");
+    println!("  cosm-relay pause --lane <lane-id>");
+    println!("  cosm-relay resume --lane <lane-id>");
+    println!("  cosm-relay stop --lane <lane-id>");
 }
 
 fn parse_arg(args: &[String], flag: &str) -> Option<String> {
@@ -60,7 +60,7 @@ fn main() {
         }
     }
 
-    let lane_id_str = parse_arg(&args, "--lane").unwrap_or_else(|| "tuff-relay".to_string());
+    let lane_id_str = parse_arg(&args, "--lane").unwrap_or_else(|| "cosm-relay".to_string());
     let lane_id = match LaneId::new(&lane_id_str) {
         Ok(lid) => lid,
         Err(e) => {
@@ -136,29 +136,64 @@ fn main() {
 
             let thread_id = env::var("CODEX_TEST_THREAD_ID")
                 .ok()
-                .or_else(|| parse_arg(&args, "--thread"));
+                .or_else(|| parse_arg(&args, "--thread"))
+                .or_else(|| {
+                    if lane_id.as_str() == "poc-fastpath-007" {
+                        Some("01a20de6-d7d3-71e2-af86-fff5791dd860".to_string())
+                    } else {
+                        None
+                    }
+                });
+
+            let lanes_arg = parse_arg(&args, "--lanes");
+            let lane_ids: Vec<LaneId> = if let Some(ref l_str) = lanes_arg {
+                l_str
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| LaneId::new(s).expect("Invalid lane ID in --lanes"))
+                    .collect()
+            } else {
+                vec![lane_id.clone()]
+            };
 
             let mut runtime = RelayRuntime::new(&state_dir);
-            if let Err(e) = runtime.register_lane(LaneConfig {
-                id: lane_id.clone(),
-                repo_root: repo_root.clone(),
-                binding_epoch: 1,
-                worker_thread_id: thread_id,
-            }) {
-                eprintln!("Failed to register lane: {}", e);
-                process::exit(1);
+            for lid in &lane_ids {
+                let tid = if lid == &lane_id {
+                    thread_id.clone()
+                } else {
+                    None
+                };
+                if let Err(e) = runtime.register_lane(LaneConfig {
+                    id: lid.clone(),
+                    repo_root: repo_root.clone(),
+                    binding_epoch: 1,
+                    worker_thread_id: tid,
+                }) {
+                    eprintln!("Failed to register lane {}: {}", lid.as_str(), e);
+                    process::exit(1);
+                }
+
+                // Start the initial run on the lane if not already started
+                if runtime
+                    .get_state(lid)
+                    .and_then(|s| s.run_id.as_ref())
+                    .is_none()
+                {
+                    let initial_run_id = RunId::new("run-001").unwrap();
+                    let _ = runtime.handle_event(Event::StartRun {
+                        lane_id: lid.clone(),
+                        binding_epoch: 1,
+                        run_id: initial_run_id,
+                    });
+                }
             }
 
-            // Start the initial run on the lane so it enters WaitTask
-            let initial_run_id = RunId::new("run-001").unwrap();
-            let _ = runtime.handle_event(Event::StartRun {
-                lane_id: lane_id.clone(),
-                binding_epoch: 1,
-                run_id: initial_run_id,
-            });
-
             let runtime_arc = Arc::new(Mutex::new(runtime));
-            let adapter = Arc::new(SupervisorAdapter::new(runtime_arc.clone(), lane_id.clone()));
+            let adapter = Arc::new(SupervisorAdapter::new_multi(
+                runtime_arc.clone(),
+                lane_ids.clone(),
+            ));
 
             // Start HTTP Gateway (fail-closed token)
             let http_gateway =
@@ -173,133 +208,452 @@ fn main() {
                     }
                 };
 
-            // Start IPC Server
-            let ipc_socket = state_dir
-                .join("ipc")
-                .join(format!("{}.sock", lane_id.as_str()));
-            let rt_for_ipc = runtime_arc.clone();
-            let lid_for_ipc = lane_id.clone();
-            let _ipc_server = match IpcServer::start(ipc_socket.clone(), move |req| {
-                let mut rt = match rt_for_ipc.lock() {
-                    Ok(guard) => guard,
-                    Err(e) => {
-                        return IpcResponse {
-                            success: false,
-                            payload: serde_json::Value::Null,
-                            error: Some(e.to_string()),
+            // Start IPC Servers for each registered lane
+            let mut ipc_servers = Vec::new();
+            for lid in &lane_ids {
+                let ipc_socket = state_dir.join("ipc").join(format!("{}.sock", lid.as_str()));
+                let rt_for_ipc = runtime_arc.clone();
+                let lid_for_ipc = lid.clone();
+                let ad_for_ipc = adapter.clone();
+                let ipc_server = match IpcServer::start(ipc_socket.clone(), move |req| {
+                    match req {
+                        IpcRequest::Status { lane_id: req_lid } => {
+                            let target_lid =
+                                req_lid.unwrap_or_else(|| lid_for_ipc.as_str().to_string());
+                            match ad_for_ipc.status(&target_lid) {
+                                Ok(st_dto) => IpcResponse {
+                                    success: true,
+                                    payload: serde_json::to_value(st_dto).unwrap_or_default(),
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(e),
+                                },
+                            }
                         }
+                        IpcRequest::Submit {
+                            lane_id: req_lid,
+                            task_id,
+                            payload_json,
+                            in_reply_to,
+                        } => {
+                            match ad_for_ipc.submit(
+                                cosm_relay::adapters::supervisor::SubmitTaskRequest {
+                                    lane_id: req_lid,
+                                    task_id,
+                                    payload_json,
+                                    in_reply_to,
+                                },
+                            ) {
+                                Ok(res) => IpcResponse {
+                                    success: res.accepted,
+                                    payload: serde_json::to_value(&res).unwrap_or_default(),
+                                    error: res.error,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(e),
+                                },
+                            }
+                        }
+                        IpcRequest::GetReport { lane_id: req_lid } => {
+                            match ad_for_ipc.get_report(&req_lid) {
+                                Ok(res) => IpcResponse {
+                                    success: true,
+                                    payload: serde_json::to_value(&res).unwrap_or_default(),
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(e),
+                                },
+                            }
+                        }
+                        IpcRequest::Ack {
+                            lane_id: req_lid,
+                            report_id,
+                        } => {
+                            match ad_for_ipc.ack(
+                                cosm_relay::adapters::supervisor::AckReportRequest {
+                                    lane_id: req_lid,
+                                    report_id,
+                                },
+                            ) {
+                                Ok(res) => IpcResponse {
+                                    success: res.acked,
+                                    payload: serde_json::to_value(&res).unwrap_or_default(),
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(e),
+                                },
+                            }
+                        }
+                        IpcRequest::Pause { lane_id: req_lid } => {
+                            let mut rt = match rt_for_ipc.lock() {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(e.to_string()),
+                                    }
+                                }
+                            };
+                            let target_lid =
+                                LaneId::new(&req_lid).unwrap_or_else(|_| lid_for_ipc.clone());
+                            match rt.handle_event(Event::PauseRequested {
+                                lane_id: target_lid,
+                            }) {
+                                Ok((st, _)) => IpcResponse {
+                                    success: true,
+                                    payload: serde_json::to_value(st).unwrap_or_default(),
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(format!("{:?}", e)),
+                                },
+                            }
+                        }
+                        IpcRequest::Resume { lane_id: req_lid } => {
+                            let mut rt = match rt_for_ipc.lock() {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(e.to_string()),
+                                    }
+                                }
+                            };
+                            let target_lid =
+                                LaneId::new(&req_lid).unwrap_or_else(|_| lid_for_ipc.clone());
+                            match rt.handle_event(Event::ResumeRequested {
+                                lane_id: target_lid,
+                            }) {
+                                Ok((st, _)) => IpcResponse {
+                                    success: true,
+                                    payload: serde_json::to_value(st).unwrap_or_default(),
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(format!("{:?}", e)),
+                                },
+                            }
+                        }
+                        IpcRequest::Stop { lane_id: req_lid } => {
+                            let mut rt = match rt_for_ipc.lock() {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(e.to_string()),
+                                    }
+                                }
+                            };
+                            let target_lid =
+                                LaneId::new(&req_lid).unwrap_or_else(|_| lid_for_ipc.clone());
+                            match rt.handle_event(Event::StopRequested {
+                                lane_id: target_lid,
+                            }) {
+                                Ok((st, _)) => IpcResponse {
+                                    success: true,
+                                    payload: serde_json::to_value(st).unwrap_or_default(),
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(format!("{:?}", e)),
+                                },
+                            }
+                        }
+                        IpcRequest::Interrupt {
+                            lane_id: req_lid,
+                            reason,
+                        } => {
+                            match ad_for_ipc.interrupt(
+                                cosm_relay::adapters::supervisor::InterruptTaskRequest {
+                                    lane_id: req_lid,
+                                    reason,
+                                },
+                            ) {
+                                Ok(res) => IpcResponse {
+                                    success: res.interrupted,
+                                    payload: serde_json::to_value(&res).unwrap_or_default(),
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(e),
+                                },
+                            }
+                        }
+                        IpcRequest::Reconcile { lane_id: req_lid } => {
+                            match ad_for_ipc.reconcile(&req_lid) {
+                                Ok(res) => IpcResponse {
+                                    success: true,
+                                    payload: res,
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(e),
+                                },
+                            }
+                        }
+                        IpcRequest::Diagnose { lane_id: req_lid } => {
+                            match ad_for_ipc.diagnose(&req_lid) {
+                                Ok(res) => IpcResponse {
+                                    success: true,
+                                    payload: res,
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(e),
+                                },
+                            }
+                        }
+                        IpcRequest::GetAlerts { lane_id: req_lid } => {
+                            match ad_for_ipc.get_alerts(&req_lid) {
+                                Ok(res) => IpcResponse {
+                                    success: true,
+                                    payload: res,
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(e),
+                                },
+                            }
+                        }
+                        IpcRequest::ExportRaw { lane_id: req_lid } => {
+                            let rt = match rt_for_ipc.lock() {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(e.to_string()),
+                                    }
+                                }
+                            };
+                            let target_lid =
+                                LaneId::new(&req_lid).unwrap_or_else(|_| lid_for_ipc.clone());
+                            if let Some(st) = rt.get_state(&target_lid) {
+                                let report_raw = st
+                                    .pending_report
+                                    .as_ref()
+                                    .map(|r| r.payload_utf8.to_string());
+                                IpcResponse {
+                                    success: true,
+                                    payload: serde_json::json!({
+                                        "lane_id": target_lid.as_str(),
+                                        "raw_report": report_raw,
+                                    }),
+                                    error: None,
+                                }
+                            } else {
+                                IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some("Lane not found".to_string()),
+                                }
+                            }
+                        }
+                        IpcRequest::GetPendingApprovals { lane_id: req_lid } => {
+                            let rt = match rt_for_ipc.lock() {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(e.to_string()),
+                                    }
+                                }
+                            };
+                            let target_lid =
+                                LaneId::new(&req_lid).unwrap_or_else(|_| lid_for_ipc.clone());
+                            if let Some(st) = rt.get_state(&target_lid) {
+                                let pending = match &st.execution_substate {
+                                    cosm_relay::core::state::ExecutionSubstate::AwaitingApproval {
+                                        request_id,
+                                        method,
+                                        details,
+                                        started_at_ms,
+                                    } => vec![serde_json::json!({
+                                        "lane_id": target_lid.as_str(),
+                                        "binding_epoch": st.binding_epoch,
+                                        "task_id": st.active_task.as_ref().map(|t| t.as_str()),
+                                        "turn_id": st.worker_turn.as_ref().map(|t| t.as_str()),
+                                        "request_id": request_id,
+                                        "method": method,
+                                        "details": details,
+                                        "started_at_ms": started_at_ms,
+                                    })],
+                                    _ => vec![],
+                                };
+                                IpcResponse {
+                                    success: true,
+                                    payload: serde_json::json!({ "pending_approvals": pending }),
+                                    error: None,
+                                }
+                            } else {
+                                IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some("Lane not found".to_string()),
+                                }
+                            }
+                        }
+                        IpcRequest::ResolveApproval {
+                            lane_id: req_lid,
+                            binding_epoch,
+                            app_server_connection_generation,
+                            task_id,
+                            turn_id,
+                            request_id,
+                            decision,
+                            ..
+                        } => {
+                            let mut rt = match rt_for_ipc.lock() {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(e.to_string()),
+                                    }
+                                }
+                            };
+                            let target_lid = match LaneId::new(&req_lid) {
+                                Ok(id) => id,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(format!("Invalid lane_id: {:?}", e)),
+                                    }
+                                }
+                            };
+                            let tid = match TaskId::new(&task_id) {
+                                Ok(id) => id,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(format!("Invalid task_id: {:?}", e)),
+                                    }
+                                }
+                            };
+                            let turn = match TurnId::new(&turn_id) {
+                                Ok(id) => id,
+                                Err(e) => {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some(format!("Invalid turn_id: {:?}", e)),
+                                    }
+                                }
+                            };
+
+                            // Validate against current state
+                            if let Some(st) = rt.get_state(&target_lid) {
+                                if st.binding_epoch != binding_epoch {
+                                    return IpcResponse {
+                                        success: false,
+                                        payload: serde_json::Value::Null,
+                                        error: Some("Binding epoch mismatch".to_string()),
+                                    };
+                                }
+                                match &st.execution_substate {
+                                    cosm_relay::core::state::ExecutionSubstate::AwaitingApproval {
+                                        request_id: cur_req_id,
+                                        ..
+                                    } => {
+                                        if cur_req_id != &request_id {
+                                            return IpcResponse {
+                                                success: false,
+                                                payload: serde_json::Value::Null,
+                                                error: Some("Request ID mismatch".to_string()),
+                                            };
+                                        }
+                                    }
+                                    other => {
+                                        return IpcResponse {
+                                            success: false,
+                                            payload: serde_json::Value::Null,
+                                            error: Some(format!(
+                                                "Lane not awaiting approval (current substate: {:?})",
+                                                other
+                                            )),
+                                        };
+                                    }
+                                }
+                            } else {
+                                return IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some("Lane not found".to_string()),
+                                };
+                            }
+
+                            match rt.handle_event(Event::ApprovalDecisionRecorded {
+                                lane_id: target_lid,
+                                binding_epoch,
+                                app_server_connection_generation,
+                                task_id: tid,
+                                turn_id: turn,
+                                request_id,
+                                decision,
+                            }) {
+                                Ok((st, _)) => IpcResponse {
+                                    success: true,
+                                    payload: serde_json::to_value(st).unwrap_or_default(),
+                                    error: None,
+                                },
+                                Err(e) => IpcResponse {
+                                    success: false,
+                                    payload: serde_json::Value::Null,
+                                    error: Some(format!("{:?}", e)),
+                                },
+                            }
+                        }
+                    }
+                }) {
+                    Ok(srv) => {
+                        println!("IPC Server listening on {:?}", ipc_socket);
+                        srv
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Failed to start IPC Server for lane {}: {}",
+                            lid.as_str(),
+                            e
+                        );
+                        process::exit(1);
                     }
                 };
-                match req {
-                    IpcRequest::Status { .. } => {
-                        if let Some(st) = rt.get_state(&lid_for_ipc) {
-                            IpcResponse {
-                                success: true,
-                                payload: serde_json::to_value(st).unwrap_or_default(),
-                                error: None,
-                            }
-                        } else {
-                            IpcResponse {
-                                success: false,
-                                payload: serde_json::Value::Null,
-                                error: Some("Lane not found".to_string()),
-                            }
-                        }
-                    }
-                    IpcRequest::Pause { .. } => {
-                        match rt.handle_event(Event::PauseRequested {
-                            lane_id: lid_for_ipc.clone(),
-                        }) {
-                            Ok((st, _)) => IpcResponse {
-                                success: true,
-                                payload: serde_json::to_value(st).unwrap_or_default(),
-                                error: None,
-                            },
-                            Err(e) => IpcResponse {
-                                success: false,
-                                payload: serde_json::Value::Null,
-                                error: Some(format!("{:?}", e)),
-                            },
-                        }
-                    }
-                    IpcRequest::Resume { .. } => {
-                        match rt.handle_event(Event::ResumeRequested {
-                            lane_id: lid_for_ipc.clone(),
-                        }) {
-                            Ok((st, _)) => IpcResponse {
-                                success: true,
-                                payload: serde_json::to_value(st).unwrap_or_default(),
-                                error: None,
-                            },
-                            Err(e) => IpcResponse {
-                                success: false,
-                                payload: serde_json::Value::Null,
-                                error: Some(format!("{:?}", e)),
-                            },
-                        }
-                    }
-                    IpcRequest::Stop { .. } => {
-                        match rt.handle_event(Event::StopRequested {
-                            lane_id: lid_for_ipc.clone(),
-                        }) {
-                            Ok((st, _)) => IpcResponse {
-                                success: true,
-                                payload: serde_json::to_value(st).unwrap_or_default(),
-                                error: None,
-                            },
-                            Err(e) => IpcResponse {
-                                success: false,
-                                payload: serde_json::Value::Null,
-                                error: Some(format!("{:?}", e)),
-                            },
-                        }
-                    }
-                    IpcRequest::Interrupt { .. } => {
-                        // Note per CRITICAL_SOURCE_FINDINGS:
-                        // Genuine interrupt requires communicating to the worker's active turn via codex app-server RPC
-                        // (turn/interrupt) and waiting for authoritative turn/completed with status=interrupted.
-                        // Faking success without worker RPC is prohibited.
-                        IpcResponse {
-                            success: false,
-                            payload: serde_json::Value::Null,
-                            error: Some("NOT_SUPPORTED: out-of-band turn interrupt requires app-server turn/interrupt RPC channel".to_string()),
-                        }
-                    }
-                    IpcRequest::ExportRaw { .. } => {
-                        if let Some(st) = rt.get_state(&lid_for_ipc) {
-                            let report_raw = st
-                                .pending_report
-                                .as_ref()
-                                .map(|r| r.payload_utf8.to_string());
-                            IpcResponse {
-                                success: true,
-                                payload: serde_json::json!({
-                                    "lane_id": lid_for_ipc.as_str(),
-                                    "raw_report": report_raw,
-                                }),
-                                error: None,
-                            }
-                        } else {
-                            IpcResponse {
-                                success: false,
-                                payload: serde_json::Value::Null,
-                                error: Some("Lane not found".to_string()),
-                            }
-                        }
-                    }
-                }
-            }) {
-                Ok(srv) => {
-                    println!("IPC Server listening on {:?}", ipc_socket);
-                    srv
-                }
-                Err(e) => {
-                    eprintln!("Failed to start IPC Server: {}", e);
-                    process::exit(1);
-                }
-            };
+                ipc_servers.push(ipc_server);
+            }
 
-            // Start LaneDriver background thread with verified worker binding
+            // Start LaneDriver background thread with verified worker binding for primary lane
             let codex_bin =
                 env::var("CODEX_BIN").unwrap_or_else(|_| "/home/flux/.local/bin/codex".to_string());
             let _driver = match LaneDriver::spawn(runtime_arc.clone(), lane_id.clone(), codex_bin) {
@@ -314,8 +668,8 @@ fn main() {
             };
 
             println!(
-                "COSM-Relay daemon running for lane {} (PID: {})",
-                lane_id.as_str(),
+                "COSM-Relay daemon running for lanes {:?} (PID: {})",
+                lane_ids.iter().map(|l| l.as_str()).collect::<Vec<_>>(),
                 process::id()
             );
             println!("READY");
@@ -333,6 +687,7 @@ fn main() {
                 }
             }
             drop(http_gateway);
+            drop(ipc_servers);
         }
         "mcp-server" => {
             let mut runtime = RelayRuntime::new(&state_dir);
@@ -344,7 +699,7 @@ fn main() {
             });
             let runtime_arc = Arc::new(Mutex::new(runtime));
             let adapter = Arc::new(SupervisorAdapter::new(runtime_arc, lane_id));
-            let server = SupervisorMcpServer::new(adapter);
+            let server = SupervisorMcpServer::with_state_dir(adapter, state_dir);
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             if let Err(e) = server.serve_stdio(stdin.lock(), stdout.lock()) {

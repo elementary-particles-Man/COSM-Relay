@@ -3,7 +3,7 @@
 1. status:
    - description: "Query current phase, epoch, active task, pending report, and pause status for a registered lane."
    - parameters:
-     - lane_id (string, required): Registered lane identifier (e.g. "tuff-relay").
+     - lane_id (string, required): Registered lane identifier (e.g. "cosm-relay").
 
 2. submit:
    - description: "Submit a new task JSON payload to a registered lane."

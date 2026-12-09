@@ -29,7 +29,7 @@ export CODEX_BIN="/home/flux/.local/bin/codex"
 Launch the release binary on loopback port `127.0.0.1:18888`:
 
 ```bash
-target/release/tuff-relay serve \
+target/release/cosm-relay serve \
   --lane poc-fastpath-007 \
   --bind 127.0.0.1:18888
 ```
@@ -57,7 +57,7 @@ curl -s -H "Authorization: Bearer $RELAY_AUTH_TOKEN" \
 ### Query Status (IPC Socket)
 ```bash
 # Query lane state via the 0600 Unix domain socket
-target/release/tuff-relay status --lane poc-fastpath-007 --json
+target/release/cosm-relay status --lane poc-fastpath-007 --json
 ```
 
 ---

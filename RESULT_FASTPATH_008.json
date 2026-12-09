@@ -1,0 +1,70 @@
+{
+  "work_id": "COSM-RELAY-FASTPATH-008",
+  "completion_timestamp_utc": "2026-11-26T20:17:00Z",
+  "git_head": "92050755dc06556821d782be70f8587a1f36bb3e",
+  "local_daemon_pid_and_phase": {
+    "pid": 1078075,
+    "lane_id": "poc-fastpath-007",
+    "bind_addr": "127.0.0.1:18888",
+    "phase": "WaitTask",
+    "binding_epoch": 1,
+    "worker_thread_id": "01a20de6-d7d3-71e2-af86-fff5791dd860"
+  },
+  "cloudflared_version_and_source": {
+    "version": "2026.11.2",
+    "source": "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+    "local_path": "/home/flux/.local/bin/cloudflared"
+  },
+  "tunnel_pid": 1078595,
+  "temporary_https_url": "https://multiple-windsor-autos-hereby.trycloudflare.com",
+  "status_http_code_and_phase": {
+    "http_code": 200,
+    "phase": "WaitTask"
+  },
+  "security_verifications": {
+    "unauthorized_test": {
+      "result": "PASS",
+      "status_code": 401
+    },
+    "bad_token_test": {
+      "result": "PASS",
+      "status_code": 401
+    },
+    "wrong_lane_test": {
+      "result": "PASS",
+      "status_code": 403,
+      "details": "Only 'poc-fastpath-007' is permitted through the status proxy"
+    },
+    "write_denial_test": {
+      "result": "PASS",
+      "status_code": 405,
+      "details": "POST /submit rejected with 405 Method Not Allowed"
+    }
+  },
+  "secret_local_retrieval_instructions_without_value": "Execute `cat /tmp/cosm-poc-fastpath-007/relay_token.secret` on the local terminal. Do not share, log, or commit this value.",
+  "site_status_only_prompt": "SITE_PROMPT_STATUS_ONLY.txt",
+  "tunnel_expiry_and_stop_commands": {
+    "max_initial_ttl_minutes": 30,
+    "stop_tunnel_cmd": "kill $(cat /tmp/cosm-poc-fastpath-007/tunnel.pid) 2>/dev/null",
+    "stop_proxy_cmd": "kill $(cat /tmp/cosm-poc-fastpath-007/proxy.pid) 2>/dev/null",
+    "stop_daemon_cmd": "kill $(cat /tmp/cosm-poc-fastpath-007/daemon.pid) 2>/dev/null",
+    "stop_all_cmd": "kill $(cat /tmp/cosm-poc-fastpath-007/tunnel.pid /tmp/cosm-poc-fastpath-007/proxy.pid /tmp/cosm-poc-fastpath-007/daemon.pid) 2>/dev/null"
+  },
+  "PASS_FAIL_NOT_RUN_BLOCKED_per_step": {
+    "H1_baseline_and_isolation": "PASS",
+    "H2_user_space_cloudflared_download": "PASS",
+    "H3_local_relay_daemon_18888": "PASS",
+    "H4_status_only_proxy_18889": "PASS",
+    "H5_quick_tunnel_https_verification": "PASS",
+    "H6_sites_status_only_prompt": "PASS",
+    "AC-01_real_chatgpt_supervisor_call": "NOT_RUN",
+    "AC-07_real_development_task_acceptance": "NOT_RUN",
+    "AC-08_long_running_reconnect_resilience": "NOT_RUN"
+  },
+  "remaining_human_actions": [
+    "Step 1: In your ChatGPT Plus Supervisor conversation, summon `@Sites Create a new site named 'COSM-Relay-Status-Bridge'`.",
+    "Step 2: Paste the contents of `SITE_PROMPT_STATUS_ONLY.txt` into the Site prompt.",
+    "Step 3: Retrieve your secret token locally via `cat /tmp/cosm-poc-fastpath-007/relay_token.secret` and enter it into the Site settings / RELAY_AUTH_TOKEN secret field.",
+    "Step 4: Publish as a Personal Plugin, enable it in the ChatGPT conversation, and invoke `status(lane_id=\"poc-fastpath-007\")`."
+  ]
+}

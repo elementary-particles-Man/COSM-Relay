@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mountpoint_path="${1:-${COSM_RELAY_MOUNTPOINT:-/mnt/cosm-relay}}"
+if ! mountpoint -q -- "$mountpoint_path"; then
+  printf 'not mounted: %s\n' "$mountpoint_path" >&2
+  exit 1
+fi
+exec fusermount3 -u -- "$mountpoint_path"

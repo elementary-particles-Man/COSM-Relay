@@ -1,11 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
-use tuff_relay::adapters::codex::CodexAppServerClient;
-use tuff_relay::core::envelope::{Envelope, MessageKind};
-use tuff_relay::core::reducer::Event;
-use tuff_relay::core::state::Phase;
-use tuff_relay::core::types::{LaneId, MessageId, RunId, TaskId};
-use tuff_relay::runtime::{LaneConfig, RelayRuntime};
+use cosm_relay::adapters::codex::CodexAppServerClient;
+use cosm_relay::core::envelope::{Envelope, MessageKind};
+use cosm_relay::core::reducer::Event;
+use cosm_relay::core::state::Phase;
+use cosm_relay::core::types::{LaneId, MessageId, RunId, TaskId};
+use cosm_relay::runtime::{LaneConfig, RelayRuntime};
 
 #[test]
 fn test_live_codex_app_server_turn_execution_on_test_thread() {
@@ -27,7 +27,7 @@ fn test_live_codex_app_server_turn_execution_on_test_thread() {
     runtime
         .register_lane(LaneConfig {
             id: lane_id.clone(),
-            repo_root: PathBuf::from("/mnt/thpdoc/Develop/TUFF-Relay"),
+            repo_root: PathBuf::from("/mnt/thpdoc/Develop/COSM-Relay"),
             binding_epoch: epoch,
             worker_thread_id: Some("01a20de6-d7d3-71e2-af86-fff5791dd860".to_string()),
         })

@@ -1,4 +1,4 @@
-# TUFF-Relay 基本設計書
+# COSM-Relay 基本設計書
 
 | 項目 | 内容 |
 |---|---|
@@ -6,7 +6,7 @@
 | 版 | Rev.0.1-Draft |
 | 作成日 | 2026-11-24 JST |
 | 位置付け | TUFF開発・最優先支援案件／協議用ドラフト |
-| 対応文書 | TUFF-Relay 詳細設計書 Rev.0.1-Draft（TR-DD-001） |
+| 対応文書 | COSM-Relay 詳細設計書 Rev.0.1-Draft（TR-DD-001） |
 
 > 本書は既存開発体制を変更するための設計書ではない。人間が担当している双方向転送を置換するための基本設計書である。
 
@@ -37,7 +37,7 @@
 
 ### 1.2 優先順位 [F]
 
-TUFF-RelayをTUFF開発の最優先支援案件とする。特定LLM、LoRA、推論エンジン選定は本案件の成立条件としない。TUFF-TagのRust実装を含む、既決仕様の開発全般に適用する。
+COSM-RelayをTUFF開発の最優先支援案件とする。特定LLM、LoRA、推論エンジン選定は本案件の成立条件としない。TUFF-TagのRust実装を含む、既決仕様の開発全般に適用する。
 
 ### 1.3 基本原則 [F/P]
 
@@ -69,7 +69,7 @@ TUFF-RelayをTUFF開発の最優先支援案件とする。特定LLM、LoRA、�
           │ 正式な接続インターフェース [R-01]
           ▼
 ┌─────────────────────────────┐
-│ TUFF-Relay（Rust）             │
+│ COSM-Relay（Rust）             │
 │  Supervisor Adapter          │
 │  Relay Core / State Machine  │
 │  Durable Journal             │

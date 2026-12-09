@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
-use tuff_relay::adapters::http_gateway::HttpGateway;
-use tuff_relay::adapters::supervisor::{SubmitTaskRequest, SupervisorAdapter};
-use tuff_relay::core::*;
-use tuff_relay::runtime::{LaneConfig, RelayRuntime};
+use cosm_relay::adapters::http_gateway::HttpGateway;
+use cosm_relay::adapters::supervisor::{SubmitTaskRequest, SupervisorAdapter};
+use cosm_relay::core::*;
+use cosm_relay::runtime::{LaneConfig, RelayRuntime};
 
 #[test]
 fn test_status_and_pause_during_active_dispatch() {

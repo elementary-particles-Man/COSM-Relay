@@ -1,11 +1,11 @@
-# TUFF-Relay 詳細設計書
+# COSM-Relay 詳細設計書
 
 | 項目 | 内容 |
 |---|---|
 | 文書番号 | TR-DD-001 |
 | 版 | Rev.0.1-Draft |
 | 作成日 | 2026-11-24 JST |
-| 親文書 | TUFF-Relay 基本設計書 Rev.0.1-Draft（TR-BD-001） |
+| 親文書 | COSM-Relay 基本設計書 Rev.0.1-Draft（TR-BD-001） |
 | 対象 | ローカル開発支援RelayのRust Core・状態・接続・運用・試験 |
 
 本書の具体的な型、コマンド、永続形式は実装提案 [P]。外部接続と既存メッセージ形式は基本設計のR-01〜R-06に従い未決 [R] とする。F（既決）を実装都合で変更しない。
@@ -15,7 +15,7 @@
 初版は単一Rust workspace・単一実行バイナリを原則とする。初期実装でネットワークサービス、DBサーバー、別言語ランタイムの導入を必須にしない。
 
 ```text
-TUFF-Relay/
+COSM-Relay/
   Cargo.toml
   Cargo.lock
   src/
@@ -58,7 +58,7 @@ Rustの標準ライブラリと、必要性が確認された最小限のRust依
 
 ```toml
 schema_version = 1
-state_dir = "/home/USER/.local/state/tuff-relay"
+state_dir = "/home/USER/.local/state/cosm-relay"
 
 [[lane]]
 id = "tuff-tag"
@@ -297,16 +297,16 @@ Supervisor.offer_report(binding, report) -> accepted / pending / unknown
 
 | コマンド（案） | 動作 |
 |---|---|
-| `tuff-relay doctor` | 設定、作業場所、接続機能、保存領域、アダプタ版を確認。タスク実行はしない |
-| `tuff-relay run --lane tuff-tag` | 初回運転開始または登録済みレーンの起動 |
-| `tuff-relay status [--json]` | 全レーンの状態・active task・待ち先・最終更新 |
-| `tuff-relay watch --lane tuff-tag` | 進捗・状態変化の表示。非侵襲的な読取り |
-| `tuff-relay pause --lane tuff-tag` | 新規配送を停止。実行中ターンは原則継続して結果保持 |
-| `tuff-relay interrupt --lane tuff-tag` | 対応する実行中ターンに公式中断要求。成功は外部確認で確定 |
-| `tuff-relay resume --lane tuff-tag` | 停止解除。照合・承認が未解決なら拒否 |
-| `tuff-relay reconcile --lane tuff-tag` | 正式な照会結果・未確定事項・運転員が決定する情報を表示 |
-| `tuff-relay export --lane tuff-tag --message <id>` | 原文をそのまま出力。状態は変更しない |
-| `tuff-relay stop --all` | 全レーンの新規配送停止。実行中ターンの中断は別操作 |
+| `cosm-relay doctor` | 設定、作業場所、接続機能、保存領域、アダプタ版を確認。タスク実行はしない |
+| `cosm-relay run --lane tuff-tag` | 初回運転開始または登録済みレーンの起動 |
+| `cosm-relay status [--json]` | 全レーンの状態・active task・待ち先・最終更新 |
+| `cosm-relay watch --lane tuff-tag` | 進捗・状態変化の表示。非侵襲的な読取り |
+| `cosm-relay pause --lane tuff-tag` | 新規配送を停止。実行中ターンは原則継続して結果保持 |
+| `cosm-relay interrupt --lane tuff-tag` | 対応する実行中ターンに公式中断要求。成功は外部確認で確定 |
+| `cosm-relay resume --lane tuff-tag` | 停止解除。照合・承認が未解決なら拒否 |
+| `cosm-relay reconcile --lane tuff-tag` | 正式な照会結果・未確定事項・運転員が決定する情報を表示 |
+| `cosm-relay export --lane tuff-tag --message <id>` | 原文をそのまま出力。状態は変更しない |
+| `cosm-relay stop --all` | 全レーンの新規配送停止。実行中ターンの中断は別操作 |
 
 正常時の画面例（実測値ではない）：
 

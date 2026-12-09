@@ -3,7 +3,7 @@
   "timestamp_utc": "2026-11-26T18:48:30Z",
   "lane_configuration": {
     "lane_id": "poc-fastpath-007",
-    "repo_root": "/mnt/thpdoc/Develop/TUFF-Relay",
+    "repo_root": "/mnt/thpdoc/Develop/COSM-Relay",
     "dedicated_state_dir": "/tmp/cosm-poc-fastpath-007",
     "configured_bind_addr": "127.0.0.1:18888",
     "ipc_socket_path": "/tmp/cosm-poc-fastpath-007/ipc/poc-fastpath-007.sock"

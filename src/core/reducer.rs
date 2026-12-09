@@ -87,24 +87,131 @@ pub enum Event {
         run_id: RunId,
         outcome: ReconcileOutcome,
     },
+    ServerRequestObserved {
+        lane_id: LaneId,
+        binding_epoch: u64,
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+        method: String,
+        params: serde_json::Value,
+    },
+    ApprovalDecisionRecorded {
+        lane_id: LaneId,
+        binding_epoch: u64,
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+        decision: crate::core::approval::ApprovalDecision,
+    },
+    ApprovalResponseIntent {
+        lane_id: LaneId,
+        binding_epoch: u64,
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+        decision: crate::core::approval::ApprovalDecision,
+    },
+    ApprovalResponseSent {
+        lane_id: LaneId,
+        binding_epoch: u64,
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+    },
+    ServerRequestResolved {
+        lane_id: LaneId,
+        binding_epoch: u64,
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DurableEventBody {
-    RunStarted { run_id: RunId },
-    TaskAccepted { envelope: Envelope },
-    DispatchIntent { task_id: TaskId },
-    WorkerBound { task_id: TaskId, turn_id: TurnId },
-    ReportStored { report: Envelope },
-    DecisionReportStored { report: Envelope },
-    WorkerFailed { failure_report: Envelope },
-    Uncertain { reason: String },
-    ReportAcked { report_id: MessageId },
-    DecisionAccepted { continuation_task: Envelope },
-    PauseRequested { current_phase: Phase },
-    ResumeRequested { current_phase: Phase },
-    RunStopped { run_id: Option<RunId> },
-    Reconciled { outcome: ReconcileOutcome },
+    RunStarted {
+        run_id: RunId,
+    },
+    TaskAccepted {
+        envelope: Envelope,
+    },
+    DispatchIntent {
+        task_id: TaskId,
+    },
+    WorkerBound {
+        task_id: TaskId,
+        turn_id: TurnId,
+    },
+    ReportStored {
+        report: Envelope,
+    },
+    DecisionReportStored {
+        report: Envelope,
+    },
+    WorkerFailed {
+        failure_report: Envelope,
+    },
+    Uncertain {
+        reason: String,
+    },
+    ReportAcked {
+        report_id: MessageId,
+    },
+    DecisionAccepted {
+        continuation_task: Envelope,
+    },
+    PauseRequested {
+        current_phase: Phase,
+    },
+    ResumeRequested {
+        current_phase: Phase,
+    },
+    RunStopped {
+        run_id: Option<RunId>,
+    },
+    Reconciled {
+        outcome: ReconcileOutcome,
+    },
+    ServerRequestObserved {
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+        method: String,
+        params: serde_json::Value,
+    },
+    ApprovalDecisionRecorded {
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+        decision: crate::core::approval::ApprovalDecision,
+    },
+    ApprovalResponseIntent {
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+        decision: crate::core::approval::ApprovalDecision,
+    },
+    ApprovalResponseSent {
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+    },
+    ServerRequestResolved {
+        app_server_connection_generation: u64,
+        task_id: TaskId,
+        turn_id: TurnId,
+        request_id: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +578,7 @@ pub fn reduce(
 
             let mut next = state.clone();
             next.phase = Phase::ReportReady;
+            next.execution_substate = crate::core::state::ExecutionSubstate::Executing;
             next.pending_report = Some(report_envelope.clone());
             next.last_report_was_decision_required = is_decision_required;
             next.journal_seq += 1;
@@ -905,6 +1013,197 @@ pub fn reduce(
             };
             let effects = vec![SideEffect::PersistEvent(journal_event)];
             Ok((next, effects))
+        }
+        Event::ServerRequestObserved {
+            lane_id,
+            binding_epoch,
+            app_server_connection_generation,
+            task_id,
+            turn_id,
+            request_id,
+            method,
+            params,
+        } => {
+            if lane_id != state.lane_id {
+                return Err(ReduceError::LaneMismatch);
+            }
+            if binding_epoch != state.binding_epoch {
+                return Err(ReduceError::EpochMismatch);
+            }
+            if state.phase != Phase::Running {
+                return Err(ReduceError::InvalidPhaseTransition {
+                    current: state.phase,
+                    attempted: "ServerRequestObserved",
+                });
+            }
+            if state.active_task.as_ref() != Some(&task_id)
+                || state.worker_turn.as_ref() != Some(&turn_id)
+            {
+                return Err(ReduceError::TaskMismatch);
+            }
+
+            let mut next = state.clone();
+            next.journal_seq += 1;
+            next.execution_substate = crate::core::state::ExecutionSubstate::AwaitingApproval {
+                request_id: request_id.clone(),
+                method: method.clone(),
+                details: params.clone(),
+                started_at_ms: 0,
+            };
+
+            let journal_event = DurableJournalEvent {
+                seq: next.journal_seq,
+                lane_id: next.lane_id.clone(),
+                binding_epoch: next.binding_epoch,
+                body: DurableEventBody::ServerRequestObserved {
+                    app_server_connection_generation,
+                    task_id: task_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request_id: request_id.clone(),
+                    method: method.clone(),
+                    params: params.clone(),
+                },
+            };
+            Ok((next, vec![SideEffect::PersistEvent(journal_event)]))
+        }
+
+        Event::ApprovalDecisionRecorded {
+            lane_id,
+            binding_epoch,
+            app_server_connection_generation,
+            task_id,
+            turn_id,
+            request_id,
+            decision,
+        } => {
+            if lane_id != state.lane_id {
+                return Err(ReduceError::LaneMismatch);
+            }
+            if binding_epoch != state.binding_epoch {
+                return Err(ReduceError::EpochMismatch);
+            }
+            if state.phase != Phase::Running {
+                return Err(ReduceError::InvalidPhaseTransition {
+                    current: state.phase,
+                    attempted: "ApprovalDecisionRecorded",
+                });
+            }
+            let mut next = state.clone();
+            next.journal_seq += 1;
+            next.execution_substate =
+                crate::core::state::ExecutionSubstate::ApprovalResponsePending;
+
+            let journal_event = DurableJournalEvent {
+                seq: next.journal_seq,
+                lane_id: next.lane_id.clone(),
+                binding_epoch: next.binding_epoch,
+                body: DurableEventBody::ApprovalDecisionRecorded {
+                    app_server_connection_generation,
+                    task_id: task_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request_id: request_id.clone(),
+                    decision: decision.clone(),
+                },
+            };
+            Ok((next, vec![SideEffect::PersistEvent(journal_event)]))
+        }
+
+        Event::ApprovalResponseIntent {
+            lane_id,
+            binding_epoch,
+            app_server_connection_generation,
+            task_id,
+            turn_id,
+            request_id,
+            decision,
+        } => {
+            if lane_id != state.lane_id {
+                return Err(ReduceError::LaneMismatch);
+            }
+            if binding_epoch != state.binding_epoch {
+                return Err(ReduceError::EpochMismatch);
+            }
+            let mut next = state.clone();
+            next.journal_seq += 1;
+            next.execution_substate =
+                crate::core::state::ExecutionSubstate::ApprovalResponsePending;
+
+            let journal_event = DurableJournalEvent {
+                seq: next.journal_seq,
+                lane_id: next.lane_id.clone(),
+                binding_epoch: next.binding_epoch,
+                body: DurableEventBody::ApprovalResponseIntent {
+                    app_server_connection_generation,
+                    task_id: task_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request_id: request_id.clone(),
+                    decision: decision.clone(),
+                },
+            };
+            Ok((next, vec![SideEffect::PersistEvent(journal_event)]))
+        }
+
+        Event::ApprovalResponseSent {
+            lane_id,
+            binding_epoch,
+            app_server_connection_generation,
+            task_id,
+            turn_id,
+            request_id,
+        } => {
+            if lane_id != state.lane_id {
+                return Err(ReduceError::LaneMismatch);
+            }
+            if binding_epoch != state.binding_epoch {
+                return Err(ReduceError::EpochMismatch);
+            }
+            let mut next = state.clone();
+            next.journal_seq += 1;
+            next.execution_substate = crate::core::state::ExecutionSubstate::Executing;
+
+            let journal_event = DurableJournalEvent {
+                seq: next.journal_seq,
+                lane_id: next.lane_id.clone(),
+                binding_epoch: next.binding_epoch,
+                body: DurableEventBody::ApprovalResponseSent {
+                    app_server_connection_generation,
+                    task_id: task_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request_id: request_id.clone(),
+                },
+            };
+            Ok((next, vec![SideEffect::PersistEvent(journal_event)]))
+        }
+
+        Event::ServerRequestResolved {
+            lane_id,
+            binding_epoch,
+            app_server_connection_generation,
+            task_id,
+            turn_id,
+            request_id,
+        } => {
+            if lane_id != state.lane_id {
+                return Err(ReduceError::LaneMismatch);
+            }
+            if binding_epoch != state.binding_epoch {
+                return Err(ReduceError::EpochMismatch);
+            }
+            let mut next = state.clone();
+            next.journal_seq += 1;
+
+            let journal_event = DurableJournalEvent {
+                seq: next.journal_seq,
+                lane_id: next.lane_id.clone(),
+                binding_epoch: next.binding_epoch,
+                body: DurableEventBody::ServerRequestResolved {
+                    app_server_connection_generation,
+                    task_id: task_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request_id: request_id.clone(),
+                },
+            };
+            Ok((next, vec![SideEffect::PersistEvent(journal_event)]))
         }
     }
 }

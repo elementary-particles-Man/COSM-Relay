@@ -10,12 +10,60 @@ use std::thread::{self, JoinHandle};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
-    Status { lane_id: Option<String> },
-    Pause { lane_id: String },
-    Resume { lane_id: String },
-    Stop { lane_id: String },
-    Interrupt { lane_id: String },
-    ExportRaw { lane_id: String },
+    Status {
+        lane_id: Option<String>,
+    },
+    Submit {
+        lane_id: String,
+        task_id: String,
+        payload_json: String,
+        in_reply_to: Option<String>,
+    },
+    GetReport {
+        lane_id: String,
+    },
+    Ack {
+        lane_id: String,
+        report_id: String,
+    },
+    Pause {
+        lane_id: String,
+    },
+    Resume {
+        lane_id: String,
+    },
+    Stop {
+        lane_id: String,
+    },
+    Interrupt {
+        lane_id: String,
+        reason: Option<String>,
+    },
+    Reconcile {
+        lane_id: String,
+    },
+    Diagnose {
+        lane_id: String,
+    },
+    GetAlerts {
+        lane_id: String,
+    },
+    ExportRaw {
+        lane_id: String,
+    },
+    GetPendingApprovals {
+        lane_id: String,
+    },
+    ResolveApproval {
+        lane_id: String,
+        binding_epoch: u64,
+        app_server_connection_generation: u64,
+        task_id: String,
+        turn_id: String,
+        request_id: serde_json::Value,
+        decision: crate::core::approval::ApprovalDecision,
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

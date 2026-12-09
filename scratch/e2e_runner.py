@@ -41,7 +41,7 @@ def send_ipc(sock_path, req_obj):
 
 def main():
     print("=== COSM-Relay Release Binary Out-of-Process E2E Verification ===")
-    binary_path = os.path.abspath("target/release/tuff-relay")
+    binary_path = os.path.abspath("target/release/cosm-relay")
     state_dir = "/tmp/cosm-e3-verification-state"
     if os.path.exists(state_dir):
         import shutil

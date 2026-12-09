@@ -1,4 +1,4 @@
-use tuff_relay::core::*;
+use cosm_relay::core::*;
 
 #[test]
 fn test_journal_append_and_replay_cycle() {

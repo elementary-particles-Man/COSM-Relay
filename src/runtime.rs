@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LaneConfig {
@@ -92,6 +93,11 @@ impl RelayRuntime {
             Event::ResumeRequested { lane_id } => lane_id.clone(),
             Event::StopRequested { lane_id } => lane_id.clone(),
             Event::Reconciled { lane_id, .. } => lane_id.clone(),
+            Event::ServerRequestObserved { lane_id, .. } => lane_id.clone(),
+            Event::ApprovalDecisionRecorded { lane_id, .. } => lane_id.clone(),
+            Event::ApprovalResponseIntent { lane_id, .. } => lane_id.clone(),
+            Event::ApprovalResponseSent { lane_id, .. } => lane_id.clone(),
+            Event::ServerRequestResolved { lane_id, .. } => lane_id.clone(),
         };
 
         let current_state = self.states.get(&lane_id).ok_or(ReduceError::LaneMismatch)?;
@@ -114,6 +120,17 @@ impl RelayRuntime {
 
         self.states.insert(lane_id, new_state.clone());
         Ok((new_state, effects))
+    }
+
+    /// Sets or updates the in-memory WorkerLiveness status for a lane.
+    pub fn update_worker_liveness(
+        &mut self,
+        lane_id: &LaneId,
+        liveness: crate::core::state::WorkerLiveness,
+    ) {
+        if let Some(state) = self.states.get_mut(lane_id) {
+            state.worker_liveness = Some(liveness);
+        }
     }
 }
 
@@ -143,6 +160,18 @@ pub fn is_explicit_decision_required(report_text: &str) -> bool {
     false
 }
 
+fn spawn_ready_codex(
+    codex_bin_path: &str,
+    worker_thread_id: Option<&str>,
+) -> Result<CodexAppServerClient, crate::adapters::codex::CodexAdapterError> {
+    let mut client = CodexAppServerClient::spawn(codex_bin_path)?;
+    client.initialize()?;
+    if let Some(thread_id) = worker_thread_id {
+        client.thread_resume(thread_id)?;
+    }
+    Ok(client)
+}
+
 impl RelayRuntime {
     /// Dispatches active accepted task up to turn_start without holding runtime lock across turn completion wait.
     pub fn begin_worker_turn(
@@ -158,14 +187,27 @@ impl RelayRuntime {
         let run_id = state.run_id.ok_or("No active run")?;
         let epoch = state.binding_epoch;
 
-        let thread_id = {
-            let cfg = self.lane_config(lane_id).ok_or("Lane config not found")?;
-            cfg.worker_thread_id
-                .clone()
-                .ok_or("No registered worker_thread_id for lane")?
+        // 1. Verify worker thread binding before recording dispatch intent
+        let thread_id = match self
+            .lane_config(lane_id)
+            .and_then(|cfg| cfg.worker_thread_id.clone())
+        {
+            Some(tid) => tid,
+            None => {
+                let reason =
+                    "No registered worker_thread_id for lane; cannot dispatch task".to_string();
+                let _ = self.handle_event(Event::DispatchUncertain {
+                    lane_id: lane_id.clone(),
+                    binding_epoch: epoch,
+                    run_id: run_id.clone(),
+                    task_id: active_task,
+                    reason: reason.clone(),
+                });
+                return Err(reason);
+            }
         };
 
-        // 1. Record dispatch intent
+        // 2. Record dispatch intent
         self.handle_event(Event::DispatchIntentRecorded {
             lane_id: lane_id.clone(),
             binding_epoch: epoch,
@@ -174,7 +216,7 @@ impl RelayRuntime {
         })
         .map_err(|e| format!("{:?}", e))?;
 
-        // 2. Start turn on Codex
+        // 3. Start turn on Codex
         let turn_id_str = match codex_client.turn_start(&thread_id, &task_env.payload_utf8) {
             Ok(tid) => tid,
             Err(e) => {
@@ -192,7 +234,7 @@ impl RelayRuntime {
         let turn_id = crate::core::types::TurnId::new(&turn_id_str)
             .map_err(|e| format!("Invalid turn ID from worker: {:?}", e))?;
 
-        // 3. Bind worker turn in runtime
+        // 4. Bind worker turn in runtime
         self.handle_event(Event::WorkerTurnBound {
             lane_id: lane_id.clone(),
             binding_epoch: epoch,
@@ -368,32 +410,63 @@ impl LaneDriver {
                 .and_then(|cfg| cfg.worker_thread_id.clone())
         };
 
-        // Synchronously verify codex client spawn, initialization and thread_resume before returning READY
-        let mut codex_client = CodexAppServerClient::spawn(&codex_bin_path).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Failed to spawn codex client: {:?}", e),
-            )
-        })?;
-
-        codex_client.initialize().map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                format!("Failed to initialize codex client: {:?}", e),
-            )
-        })?;
-
-        if let Some(ref tid) = target_thread_id {
-            codex_client.thread_resume(tid).map_err(|e| {
+        // Synchronously verify codex client spawn, initialization and thread_resume before returning READY.
+        // The background loop below can replace this process after an abnormal exit.
+        let codex_client = spawn_ready_codex(&codex_bin_path, target_thread_id.as_deref())
+            .map_err(|e| {
                 std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Failed to resume worker thread {}: {:?}", tid, e),
+                    std::io::ErrorKind::NotFound,
+                    format!("Failed to spawn codex client: {:?}", e),
                 )
             })?;
-        }
 
         let handle = thread::spawn(move || {
+            let mut codex_client = Some(codex_client);
+            let mut connection_generation = 1u64;
+            let mut restart_attempts = 0u8;
+            let mut next_restart_at = Instant::now();
             while running_clone.load(Ordering::Relaxed) {
+                let phase = {
+                    let rt = runtime_arc.lock().unwrap();
+                    rt.get_state(&lane_id)
+                        .map(|st| st.phase)
+                        .unwrap_or(crate::core::state::Phase::Stopped)
+                };
+
+                // A dead app-server must not be treated as a healthy worker.
+                // Reconnect is safe for an idle/accepted task; an already
+                // dispatched task remains subject to the existing reconcile
+                // path and is never blindly replayed.
+                if codex_client
+                    .as_mut()
+                    .map(|client| !client.is_alive())
+                    .unwrap_or(true)
+                    && phase != crate::core::state::Phase::Stopped
+                    && Instant::now() >= next_restart_at
+                    && restart_attempts < 3
+                {
+                    codex_client.take();
+                    match spawn_ready_codex(&codex_bin_path, target_thread_id.as_deref()) {
+                        Ok(client) => {
+                            codex_client = Some(client);
+                            connection_generation = connection_generation.saturating_add(1);
+                            restart_attempts = 0;
+                            next_restart_at = Instant::now();
+                        }
+                        Err(error) => {
+                            restart_attempts = restart_attempts.saturating_add(1);
+                            let backoff_seconds = 1u64 << restart_attempts.min(3);
+                            next_restart_at = Instant::now() + Duration::from_secs(backoff_seconds);
+                            eprintln!(
+                                "Worker start/reconnect failed for lane {} (attempt {}/3): {:?}",
+                                lane_id.as_str(),
+                                restart_attempts,
+                                error
+                            );
+                        }
+                    }
+                }
+
                 let dispatch_setup = {
                     let mut rt = runtime_arc.lock().unwrap();
                     let should_dispatch = if let Some(st) = rt.get_state(&lane_id) {
@@ -403,7 +476,21 @@ impl LaneDriver {
                     };
 
                     if should_dispatch {
-                        rt.begin_worker_turn(&lane_id, &mut codex_client).ok()
+                        if let Some(client) = codex_client.as_mut() {
+                            match rt.begin_worker_turn(&lane_id, client) {
+                                Ok(setup) => Some(setup),
+                                Err(e) => {
+                                    eprintln!(
+                                        "Failed to dispatch task for lane {}: {}",
+                                        lane_id.as_str(),
+                                        e
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -413,7 +500,10 @@ impl LaneDriver {
                     dispatch_setup
                 {
                     // Wait for turn completion WITHOUT holding runtime_arc lock!
-                    let result = codex_client.wait_turn_completion(&turn_id_str);
+                    let result = codex_client
+                        .as_mut()
+                        .ok_or(crate::adapters::codex::CodexAdapterError::ProcessTerminated)
+                        .and_then(|client| client.wait_turn_completion(&turn_id_str));
 
                     let mut rt = runtime_arc.lock().unwrap();
                     match result {
@@ -469,7 +559,67 @@ impl LaneDriver {
                         }
                     }
                 } else {
-                    thread::sleep(std::time::Duration::from_millis(100));
+                    // Update worker liveness with measured app_server status
+                    let is_alive = codex_client
+                        .as_mut()
+                        .map(|client| client.is_alive())
+                        .unwrap_or(false);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    {
+                        let mut rt = runtime_arc.lock().unwrap();
+                        let (_epoch, substate, active_task, worker_turn) =
+                            if let Some(st) = rt.get_state(&lane_id) {
+                                (
+                                    st.binding_epoch,
+                                    st.execution_substate.clone(),
+                                    st.active_task.clone(),
+                                    st.worker_turn.clone(),
+                                )
+                            } else {
+                                (
+                                    1,
+                                    crate::core::state::ExecutionSubstate::Executing,
+                                    None,
+                                    None,
+                                )
+                            };
+
+                        rt.update_worker_liveness(
+                            &lane_id,
+                            crate::core::state::WorkerLiveness {
+                                app_server_alive: is_alive,
+                                worker_pid: codex_client.as_ref().map(|client| client.child_pid()),
+                                app_server_connection_generation: connection_generation,
+                                execution_substate: substate,
+                                active_task_id: active_task,
+                                active_turn_id: worker_turn,
+                                turn_started_at_ms: None,
+                                last_event_type: Some("heartbeat".to_string()),
+                                last_event_at_ms: Some(now_ms),
+                                last_progress_at_ms: Some(now_ms),
+                                pending_approval_count: 0,
+                                awaiting_since_ms: None,
+                                awaiting_duration_sec: None,
+                                model_requested: None,
+                                model_observed: None,
+                                reasoning_effort_requested: None,
+                                reasoning_effort_observed: None,
+                                service_tier_requested: None,
+                                service_tier_observed: None,
+                                blocked_reason: if is_alive {
+                                    None
+                                } else if restart_attempts >= 3 {
+                                    Some("Worker start/reconnect attempts exhausted; reconcile or restart dispatcher".to_string())
+                                } else {
+                                    Some("Worker process is not alive; dispatcher is reconnecting".to_string())
+                                },
+                            },
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(200));
                 }
             }
         });

@@ -247,6 +247,11 @@ impl FileJournal {
             DurableEventBody::ResumeRequested { .. } => "ResumeRequested",
             DurableEventBody::RunStopped { .. } => "RunStopped",
             DurableEventBody::Reconciled { .. } => "Reconciled",
+            DurableEventBody::ServerRequestObserved { .. } => "ServerRequestObserved",
+            DurableEventBody::ApprovalDecisionRecorded { .. } => "ApprovalDecisionRecorded",
+            DurableEventBody::ApprovalResponseIntent { .. } => "ApprovalResponseIntent",
+            DurableEventBody::ApprovalResponseSent { .. } => "ApprovalResponseSent",
+            DurableEventBody::ServerRequestResolved { .. } => "ServerRequestResolved",
         }
         .to_string();
 
@@ -436,6 +441,34 @@ impl FileJournal {
                         state.pending_report = Some(report);
                     }
                 },
+                DurableEventBody::ServerRequestObserved {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } => {
+                    state.execution_substate =
+                        crate::core::state::ExecutionSubstate::AwaitingApproval {
+                            request_id,
+                            method,
+                            details: params,
+                            started_at_ms: 0,
+                        };
+                }
+                DurableEventBody::ApprovalDecisionRecorded { .. } => {
+                    state.execution_substate =
+                        crate::core::state::ExecutionSubstate::ApprovalResponsePending;
+                }
+                DurableEventBody::ApprovalResponseIntent { .. } => {
+                    state.execution_substate =
+                        crate::core::state::ExecutionSubstate::ApprovalResponsePending;
+                }
+                DurableEventBody::ApprovalResponseSent { .. } => {
+                    state.execution_substate = crate::core::state::ExecutionSubstate::Executing;
+                }
+                DurableEventBody::ServerRequestResolved { .. } => {
+                    // resolved in replay
+                }
             }
         }
 

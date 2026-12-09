@@ -18,7 +18,7 @@
    - annotation: read-only
    - description: "Query current phase, epoch, active task, pending report, and pause status for a registered lane."
    - parameters:
-     - lane_id (string, required): Registered lane identifier (e.g. "poc-fastpath-007" or "tuff-relay").
+     - lane_id (string, required): Registered lane identifier (e.g. "poc-fastpath-007" or "cosm-relay").
    - mapping:
      - method: GET
      - path: /status?lane_id={lane_id}

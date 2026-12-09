@@ -1,0 +1,22 @@
+[Unit]
+Description=COSM-Relay deterministic worker dispatcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/thpdoc/Develop/COSM-Relay
+EnvironmentFile=-%h/.config/cosm-relay/environment
+ExecStart=/mnt/thpdoc/Develop/COSM-Relay/target/release/cosm-relay serve --lane poc-fastpath-007 --bind 127.0.0.1:18888
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=20s
+NoNewPrivileges=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/mnt/thpdoc /tmp
+
+[Install]
+WantedBy=default.target

@@ -197,7 +197,7 @@ fn handle_http_connection(
 
     let (status_code, body_resp) = match (method, path) {
         ("GET", p) if p.starts_with("/status") => {
-            let lane_id = parse_query_param(p, "lane_id").unwrap_or("tuff-relay");
+            let lane_id = parse_query_param(p, "lane_id").unwrap_or("cosm-relay");
             match adapter.status(lane_id) {
                 Ok(st) => ("200 OK", serde_json::to_string(&st).unwrap_or_default()),
                 Err(e) => (
@@ -220,7 +220,7 @@ fn handle_http_connection(
             ),
         },
         ("GET", p) if p.starts_with("/report") => {
-            let lane_id = parse_query_param(p, "lane_id").unwrap_or("tuff-relay");
+            let lane_id = parse_query_param(p, "lane_id").unwrap_or("cosm-relay");
             match adapter.get_report(lane_id) {
                 Ok(rep) => ("200 OK", serde_json::to_string(&rep).unwrap_or_default()),
                 Err(e) => (

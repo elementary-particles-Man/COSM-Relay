@@ -1,4 +1,4 @@
-use tuff_relay::core::*;
+use cosm_relay::core::*;
 
 #[allow(clippy::too_many_arguments)]
 fn make_test_envelope(
@@ -27,7 +27,7 @@ fn make_test_envelope(
 fn test_envelope_creation_and_integrity() {
     let payload = r#"{"task": "日本語、Unicode (🚀)、改行\nを含むタスク"}"#;
     let env = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -48,7 +48,7 @@ fn test_envelope_creation_and_integrity() {
 fn test_json_roundtrip_sha256_preservation() {
     let payload = r#"{"complex": {"nested": [1, 2, 3], "japanese": "テストデータ", "escapes": "\"\\/\b\f\n\r\t"}}"#;
     let env = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -69,7 +69,7 @@ fn test_json_roundtrip_sha256_preservation() {
 
 #[test]
 fn test_normal_cycle_transitions_and_persistence_contract() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let state = LaneState::new(lane_id.clone(), 1);
     assert_eq!(state.phase, Phase::Idle);
 
@@ -92,7 +92,7 @@ fn test_normal_cycle_transitions_and_persistence_contract() {
     // 2. TaskReceived
     let task_payload = r#"{"action": "implement"}"#;
     let task_env = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -156,7 +156,7 @@ fn test_normal_cycle_transitions_and_persistence_contract() {
     // 5. WorkerTurnCompleted (ReportReady)
     let report_payload = r#"{"status": "COMPLETED", "summary": "done"}"#;
     let report_env = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -213,7 +213,7 @@ fn test_normal_cycle_transitions_and_persistence_contract() {
 
 #[test]
 fn test_c01_decision_required_to_wait_decision_flow() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let mut state = LaneState::new(lane_id.clone(), 1);
     state.phase = Phase::Running;
     state.enabled = true;
@@ -224,7 +224,7 @@ fn test_c01_decision_required_to_wait_decision_flow() {
 
     let dec_payload = r#"{"status": "DECISION_REQUIRED", "summary": "need guidance"}"#;
     let dec_env = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -264,7 +264,7 @@ fn test_c01_decision_required_to_wait_decision_flow() {
 
     // 3. Normal TaskReceived must be rejected in WaitDecision
     let normal_task = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-02",
@@ -281,7 +281,7 @@ fn test_c01_decision_required_to_wait_decision_flow() {
 
     // 4. DecisionResponseAccepted with wrong in_reply_to must be rejected
     let bad_reply_task = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-02",
@@ -303,7 +303,7 @@ fn test_c01_decision_required_to_wait_decision_flow() {
 
     // 5. DecisionResponseAccepted with valid in_reply_to -> Accepted
     let valid_continuation = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-02",
@@ -328,7 +328,7 @@ fn test_c01_decision_required_to_wait_decision_flow() {
 
 #[test]
 fn test_c02_completed_task_history_and_duplicate_rejection_100x() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let mut state = LaneState::new(lane_id.clone(), 1);
     state.phase = Phase::WaitTask;
     state.enabled = true;
@@ -336,7 +336,7 @@ fn test_c02_completed_task_history_and_duplicate_rejection_100x() {
 
     let payload = r#"{"action": "test"}"#;
     let env = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -359,7 +359,7 @@ fn test_c02_completed_task_history_and_duplicate_rejection_100x() {
 
     // Submission with same ID but different payload -> must be rejected as Conflict
     let diff_env = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -391,7 +391,7 @@ fn test_c02_completed_task_history_and_duplicate_rejection_100x() {
 
 #[test]
 fn test_c03_envelope_and_event_mismatch_rejections() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let mut state = LaneState::new(lane_id.clone(), 1);
     state.phase = Phase::WaitTask;
     state.enabled = true;
@@ -399,7 +399,7 @@ fn test_c03_envelope_and_event_mismatch_rejections() {
 
     // Run mismatch in task envelope
     let env_bad_run = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-999",
         "task-01",
@@ -415,7 +415,7 @@ fn test_c03_envelope_and_event_mismatch_rejections() {
 
     // Epoch mismatch
     let env_bad_epoch = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         2,
         "run-001",
         "task-01",
@@ -447,7 +447,7 @@ fn test_c03_envelope_and_event_mismatch_rejections() {
 
     // MessageKind mismatch (sending Report as TaskReceived)
     let env_bad_kind = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -464,7 +464,7 @@ fn test_c03_envelope_and_event_mismatch_rejections() {
 
 #[test]
 fn test_c04_dispatch_uncertain_task_validation() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let mut state = LaneState::new(lane_id.clone(), 1);
     state.phase = Phase::Dispatching;
     state.enabled = true;
@@ -505,7 +505,7 @@ fn test_c04_dispatch_uncertain_task_validation() {
 
 #[test]
 fn test_c05_worker_turn_failed_with_report_envelope() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let mut state = LaneState::new(lane_id.clone(), 1);
     state.phase = Phase::Running;
     state.enabled = true;
@@ -515,7 +515,7 @@ fn test_c05_worker_turn_failed_with_report_envelope() {
     state.worker_turn = Some(turn_id.clone());
 
     let failure_env = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "task-01",
@@ -562,7 +562,7 @@ fn test_c05_worker_turn_failed_with_report_envelope() {
 
 #[test]
 fn test_c06_reconcile_outcomes_and_rejection_of_arbitrary_resume() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let mut state = LaneState::new(lane_id.clone(), 1);
     state.phase = Phase::Reconcile;
     state.enabled = true;
@@ -613,7 +613,7 @@ fn test_c06_reconcile_outcomes_and_rejection_of_arbitrary_resume() {
 
     // Reconciled with TaskCompleted with invalid envelope (wrong task) -> Rejected
     let bad_recon_report = make_test_envelope(
-        "tuff-relay",
+        "cosm-relay",
         1,
         "run-001",
         "wrong-task",
@@ -654,7 +654,7 @@ fn test_c07_serde_identifier_validation() {
     assert!(serde_json::from_str::<LaneId>(&long_lane).is_err());
 
     // Valid LaneId
-    let valid_lane_json = r#""tuff-relay-01""#;
+    let valid_lane_json = r#""cosm-relay-01""#;
     assert!(serde_json::from_str::<LaneId>(valid_lane_json).is_ok());
 
     // Empty TaskId / RunId / MessageId / TurnId
@@ -666,7 +666,7 @@ fn test_c07_serde_identifier_validation() {
 
 #[test]
 fn test_pause_and_resume_semantics() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let mut state = LaneState::new(lane_id.clone(), 1);
     state.phase = Phase::Running;
     state.enabled = true;
@@ -696,7 +696,7 @@ fn test_pause_and_resume_semantics() {
 
 #[test]
 fn test_determinism_property() {
-    let lane_id = LaneId::new("tuff-relay").unwrap();
+    let lane_id = LaneId::new("cosm-relay").unwrap();
     let initial_state = LaneState::new(lane_id.clone(), 1);
 
     let event = Event::StartRun {

@@ -1,8 +1,8 @@
 use std::fs;
 use std::sync::{Arc, Mutex};
-use tuff_relay::adapters::supervisor::{AckReportRequest, SubmitTaskRequest, SupervisorAdapter};
-use tuff_relay::core::*;
-use tuff_relay::runtime::{LaneConfig, RelayRuntime};
+use cosm_relay::adapters::supervisor::{AckReportRequest, SubmitTaskRequest, SupervisorAdapter};
+use cosm_relay::core::*;
+use cosm_relay::runtime::{LaneConfig, RelayRuntime};
 
 #[test]
 fn test_transport_e2e_three_rounds_via_adapter() {

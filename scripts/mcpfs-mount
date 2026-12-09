@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mountpoint_path="${COSM_RELAY_MOUNTPOINT:-/mnt/cosm-relay}"
+lane_id="${COSM_RELAY_LANE_ID:-cosm-relay}"
+state_dir="${COSM_RELAY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/cosm-relay}"
+mcpfs_fusefs="${MCPFS_FUSEFS_BIN:-/mnt/thpdoc/dev_support/mcpfs/target/release/mcpfs-fusefs}"
+relay_bin="${COSM_RELAY_BIN:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/target/release/cosm-relay}"
+
+if [[ ! -x "$mcpfs_fusefs" ]]; then
+  printf 'mcpfs-fusefs is not executable: %s\n' "$mcpfs_fusefs" >&2
+  exit 1
+fi
+if [[ ! -x "$relay_bin" ]]; then
+  printf 'COSM-Relay binary is not executable: %s\n' "$relay_bin" >&2
+  exit 1
+fi
+if [[ ! -d "$mountpoint_path" ]]; then
+  printf 'mountpoint directory does not exist (create it with the permitted operator account): %s\n' "$mountpoint_path" >&2
+  exit 1
+fi
+if mountpoint -q -- "$mountpoint_path"; then
+  printf 'already mounted: %s\n' "$mountpoint_path" >&2
+  exit 1
+fi
+
+exec "$mcpfs_fusefs" mount stdio:// "$mountpoint_path" -- \
+  env COSM_RELAY_STATE_DIR="$state_dir" "$relay_bin" mcp-server --lane "$lane_id"
