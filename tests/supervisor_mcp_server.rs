@@ -1,9 +1,10 @@
-use std::fs;
-use std::sync::{Arc, Mutex};
 use cosm_relay::adapters::mcp_server::{McpJsonRpcRequest, SupervisorMcpServer};
 use cosm_relay::adapters::supervisor::SupervisorAdapter;
 use cosm_relay::core::*;
+use cosm_relay::monitor::{latest_mcp_call, MCP_CALL_LOG_FILE};
 use cosm_relay::runtime::{LaneConfig, RelayRuntime};
+use std::fs;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn test_supervisor_mcp_server_protocol() {
@@ -112,6 +113,68 @@ fn test_supervisor_mcp_server_protocol() {
     };
     let interrupt_resp = server.handle_request(interrupt_req);
     assert!(interrupt_resp.result.is_some());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_mcp_submit_records_task_and_conversation_without_payload() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("cosm-mcp-record-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let lane_id = LaneId::new("lane-mcp-record").unwrap();
+    let mut runtime = RelayRuntime::new(&temp_dir);
+    runtime
+        .register_lane(LaneConfig {
+            id: lane_id.clone(),
+            repo_root: temp_dir.clone(),
+            binding_epoch: 1,
+            worker_thread_id: None,
+        })
+        .unwrap();
+    runtime
+        .handle_event(Event::StartRun {
+            lane_id: lane_id.clone(),
+            binding_epoch: 1,
+            run_id: RunId::new("run-001").unwrap(),
+        })
+        .unwrap();
+
+    let adapter = std::sync::Arc::new(SupervisorAdapter::new(
+        std::sync::Arc::new(std::sync::Mutex::new(runtime)),
+        lane_id.clone(),
+    ));
+    let server = SupervisorMcpServer::with_state_dir(adapter, temp_dir.clone());
+    let response = server.handle_request(McpJsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(serde_json::json!(1)),
+        method: "tools/call".to_string(),
+        params: Some(serde_json::json!({
+            "name": "submit",
+            "arguments": {
+                "lane_id": "lane-mcp-record",
+                "task_id": "task-record-001",
+                "payload_json": "{\"secret\":\"must-not-be-recorded\"}",
+                "caller": "codex",
+                "conversation_id": "conversation-001"
+            }
+        })),
+    });
+
+    assert!(
+        response.error.is_none(),
+        "submit failed: {:?}",
+        response.error
+    );
+    let record = latest_mcp_call(&temp_dir, "lane-mcp-record", "task-record-001")
+        .unwrap()
+        .expect("accepted MCP submit must be recorded");
+    assert_eq!(record.caller.as_deref(), Some("codex"));
+    assert_eq!(record.conversation_id.as_deref(), Some("conversation-001"));
+    let log = fs::read_to_string(temp_dir.join(MCP_CALL_LOG_FILE)).unwrap();
+    assert!(!log.contains("must-not-be-recorded"));
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

@@ -111,6 +111,7 @@ pub struct SubmitTaskResponse {
 pub struct GetReportResponse {
     pub report_available: bool,
     pub report_id: Option<String>,
+    pub task_id: Option<String>,
     pub is_decision_required: bool,
     pub payload_utf8: Option<String>,
 }
@@ -436,6 +437,7 @@ impl SupervisorAdapter {
             Ok(GetReportResponse {
                 report_available: true,
                 report_id: Some(rep.message_id.as_str().to_string()),
+                task_id: Some(rep.task_id.as_str().to_string()),
                 is_decision_required: state.last_report_was_decision_required,
                 payload_utf8: Some(rep.payload_utf8.to_string()),
             })
@@ -443,6 +445,7 @@ impl SupervisorAdapter {
             Ok(GetReportResponse {
                 report_available: false,
                 report_id: None,
+                task_id: None,
                 is_decision_required: false,
                 payload_utf8: None,
             })

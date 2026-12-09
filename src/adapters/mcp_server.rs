@@ -1,5 +1,6 @@
 use crate::adapters::supervisor::SupervisorAdapter;
 use crate::ipc::{IpcClient, IpcRequest};
+use crate::monitor::{append_mcp_call, McpCallRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, Write};
@@ -30,6 +31,22 @@ pub struct McpJsonRpcError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+}
+
+fn submit_was_accepted(response: &McpJsonRpcResponse) -> bool {
+    response
+        .result
+        .as_ref()
+        .and_then(|result| result.get("content"))
+        .and_then(|content| content.as_array())
+        .and_then(|content| content.first())
+        .and_then(|item| item.get("text"))
+        .and_then(|text| text.as_str())
+        .and_then(|text| {
+            serde_json::from_str::<crate::adapters::supervisor::SubmitTaskResponse>(text).ok()
+        })
+        .map(|response| response.accepted)
+        .unwrap_or(false)
 }
 
 pub struct SupervisorMcpServer {
@@ -135,7 +152,9 @@ impl SupervisorMcpServer {
                                     "lane_id": { "type": "string" },
                                     "task_id": { "type": "string" },
                                     "payload_json": { "type": "string" },
-                                    "in_reply_to": { "type": "string" }
+                                    "in_reply_to": { "type": "string" },
+                                    "caller": { "type": "string" },
+                                    "conversation_id": { "type": "string" }
                                 },
                                 "required": ["lane_id", "task_id", "payload_json"]
                             }
@@ -293,8 +312,17 @@ impl SupervisorMcpServer {
                             .get("in_reply_to")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string());
+                        let caller = args
+                            .get("caller")
+                            .or_else(|| args.get("caller_id"))
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        let conversation_id = args
+                            .get("conversation_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
 
-                        if let Some(mut ipc_resp) = self.try_ipc(
+                        let response = if let Some(mut ipc_resp) = self.try_ipc(
                             lane_id,
                             IpcRequest::Submit {
                                 lane_id: lane_id.to_string(),
@@ -303,40 +331,56 @@ impl SupervisorMcpServer {
                                 in_reply_to: in_reply_to.clone(),
                             },
                         ) {
-                            ipc_resp.id = req_id;
-                            return ipc_resp;
-                        }
+                            ipc_resp.id = req_id.clone();
+                            ipc_resp
+                        } else {
+                            match self.adapter.submit(
+                                crate::adapters::supervisor::SubmitTaskRequest {
+                                    lane_id: lane_id.to_string(),
+                                    task_id: task_id.to_string(),
+                                    payload_json: payload_json.to_string(),
+                                    in_reply_to,
+                                },
+                            ) {
+                                Ok(res) => McpJsonRpcResponse {
+                                    jsonrpc: "2.0".to_string(),
+                                    id: req_id.clone(),
+                                    result: Some(serde_json::json!({
+                                        "content": [{
+                                            "type": "text",
+                                            "text": serde_json::to_string(&res).unwrap_or_default()
+                                        }]
+                                    })),
+                                    error: None,
+                                },
+                                Err(e) => McpJsonRpcResponse {
+                                    jsonrpc: "2.0".to_string(),
+                                    id: req_id.clone(),
+                                    result: None,
+                                    error: Some(McpJsonRpcError {
+                                        code: -32000,
+                                        message: e,
+                                        data: None,
+                                    }),
+                                },
+                            }
+                        };
 
-                        match self
-                            .adapter
-                            .submit(crate::adapters::supervisor::SubmitTaskRequest {
-                                lane_id: lane_id.to_string(),
-                                task_id: task_id.to_string(),
-                                payload_json: payload_json.to_string(),
-                                in_reply_to,
-                            }) {
-                            Ok(res) => McpJsonRpcResponse {
-                                jsonrpc: "2.0".to_string(),
-                                id: req_id,
-                                result: Some(serde_json::json!({
-                                    "content": [{
-                                        "type": "text",
-                                        "text": serde_json::to_string(&res).unwrap_or_default()
-                                    }]
-                                })),
-                                error: None,
-                            },
-                            Err(e) => McpJsonRpcResponse {
-                                jsonrpc: "2.0".to_string(),
-                                id: req_id,
-                                result: None,
-                                error: Some(McpJsonRpcError {
-                                    code: -32000,
-                                    message: e,
-                                    data: None,
-                                }),
-                            },
+                        if self.state_dir.is_some() && submit_was_accepted(&response) {
+                            match McpCallRecord::new(lane_id, task_id, caller, conversation_id)
+                                .and_then(|record| {
+                                    append_mcp_call(
+                                        self.state_dir.as_ref().expect("checked"),
+                                        &record,
+                                    )
+                                }) {
+                                Ok(()) => {}
+                                Err(error) => eprintln!(
+                                    "MCP submit accepted but call record was not written: {error}"
+                                ),
+                            }
                         }
+                        response
                     }
                     "get_report" => {
                         let lane_id = args.get("lane_id").and_then(|v| v.as_str()).unwrap_or("");

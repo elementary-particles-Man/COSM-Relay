@@ -1,8 +1,3 @@
-use std::env;
-use std::fs;
-use std::path::PathBuf;
-use std::process;
-use std::sync::{Arc, Mutex};
 use cosm_relay::adapters::http_gateway::HttpGateway;
 use cosm_relay::adapters::mcp_server::SupervisorMcpServer;
 use cosm_relay::adapters::supervisor::SupervisorAdapter;
@@ -10,12 +5,18 @@ use cosm_relay::core::*;
 use cosm_relay::ipc::{IpcRequest, IpcResponse, IpcServer};
 use cosm_relay::runtime::LaneDriver;
 use cosm_relay::{LaneConfig, RelayRuntime};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+use std::sync::{Arc, Mutex};
 
 fn print_usage() {
     println!("COSM-Relay Operator CLI & Server v0.1.0");
     println!("Usage:");
     println!("  cosm-relay doctor");
     println!("  cosm-relay status [--json]");
+    println!("  cosm-relay watch --lane <lane-id> --task-id <task-id> [--interval-ms <n>] [--notify-command <program>]");
     println!("  cosm-relay serve --lane <lane-id> [--bind <ip:port>] [--token <secret>] [--stdio-worker]");
     println!("  cosm-relay mcp-server --lane <lane-id>");
     println!("  cosm-relay pause --lane <lane-id>");
@@ -118,6 +119,49 @@ fn main() {
                         state.pause_requested
                     );
                 }
+            }
+        }
+        "watch" => {
+            let task_id = match parse_arg(&args, "--task-id") {
+                Some(task_id) => task_id,
+                None => {
+                    eprintln!("watch requires --task-id");
+                    process::exit(2);
+                }
+            };
+            let interval_ms = parse_arg(&args, "--interval-ms")
+                .as_deref()
+                .unwrap_or("2000")
+                .parse::<u64>()
+                .unwrap_or_else(|_| {
+                    eprintln!("--interval-ms must be an integer");
+                    process::exit(2);
+                });
+            let timeout = parse_arg(&args, "--timeout-ms")
+                .as_deref()
+                .map(|value| {
+                    value.parse::<u64>().unwrap_or_else(|_| {
+                        eprintln!("--timeout-ms must be an integer");
+                        process::exit(2);
+                    })
+                })
+                .filter(|value| *value > 0)
+                .map(std::time::Duration::from_millis);
+            let notify_command = parse_arg(&args, "--notify-command")
+                .or_else(|| env::var("COSM_RELAY_NOTIFY_COMMAND").ok());
+            let options = cosm_relay::monitor::WatchOptions {
+                interval: std::time::Duration::from_millis(interval_ms),
+                timeout,
+                notify_command,
+                caller: parse_arg(&args, "--caller").or_else(|| env::var("COSM_RELAY_CALLER").ok()),
+                conversation_id: parse_arg(&args, "--conversation-id")
+                    .or_else(|| env::var("COSM_RELAY_CONVERSATION_ID").ok()),
+            };
+            if let Err(error) =
+                cosm_relay::monitor::watch_lane(&state_dir, lane_id.as_str(), &task_id, options)
+            {
+                eprintln!("watch failed: {error}");
+                process::exit(1);
             }
         }
         "serve" => {
