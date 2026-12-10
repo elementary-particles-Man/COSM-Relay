@@ -7,7 +7,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -301,6 +301,8 @@ fn emit_once(
                     "COSM_RELAY_CONVERSATION_ID",
                     conversation_id.unwrap_or_default(),
                 )
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status()?;
             if status.success() {
                 Ok(())
@@ -313,10 +315,10 @@ fn emit_once(
     } else if let Some(conversation_id) = conversation_id {
         run_codex_queue_notifier(conversation_id, message)
     } else {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(message.as_bytes())?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "conversation_id is required for automatic completion notification",
+        ))
     };
 
     match result {
@@ -379,6 +381,8 @@ fn run_codex_queue_notifier_with_binary(
 ) -> io::Result<()> {
     let status = Command::new(binary)
         .args(codex_queue_arguments(conversation_id, message))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()?;
     if status.success() {
         Ok(())
@@ -460,6 +464,35 @@ mod tests {
                 "--resume"
             ]
         );
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn missing_conversation_id_fails_closed_without_marker() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "cosm-relay-missing-conversation-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let result = emit_once(
+            &state_dir,
+            "lane-missing-conversation",
+            "task-missing-conversation",
+            COMPLETION_NOTIFICATION_MESSAGE,
+            None,
+            Some("codex"),
+            None,
+        );
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(!notification_marker(
+            &state_dir,
+            "lane-missing-conversation",
+            "task-missing-conversation"
+        )
+        .exists());
         let _ = fs::remove_dir_all(state_dir);
     }
 }

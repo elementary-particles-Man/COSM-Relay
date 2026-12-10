@@ -3,7 +3,7 @@ use cosm_relay::adapters::mcp_server::SupervisorMcpServer;
 use cosm_relay::adapters::supervisor::SupervisorAdapter;
 use cosm_relay::core::*;
 use cosm_relay::ipc::{IpcRequest, IpcResponse, IpcServer};
-use cosm_relay::runtime::LaneDriver;
+use cosm_relay::runtime::WorkerDriver;
 use cosm_relay::{LaneConfig, RelayRuntime};
 use std::env;
 use std::fs;
@@ -697,16 +697,27 @@ fn main() {
                 ipc_servers.push(ipc_server);
             }
 
-            // Start LaneDriver background thread with verified worker binding for primary lane
+            // Start the selected worker adapter for the primary lane. PHOTON is
+            // selected when its launcher is configured; Codex remains the
+            // explicit and automatic compatibility path otherwise.
             let codex_bin =
                 env::var("CODEX_BIN").unwrap_or_else(|_| "/home/flux/.local/bin/codex".to_string());
-            let _driver = match LaneDriver::spawn(runtime_arc.clone(), lane_id.clone(), codex_bin) {
+            let worker_adapter = env::var("COSM_RELAY_WORKER_ADAPTER").unwrap_or_else(|_| {
+                if env::var_os("COSM_RELAY_PHOTON_LAUNCHER").is_some() {
+                    "photon_http".to_string()
+                } else {
+                    "codex_app_server".to_string()
+                }
+            });
+            let _driver = match WorkerDriver::spawn(
+                runtime_arc.clone(),
+                lane_id.clone(),
+                codex_bin,
+                &worker_adapter,
+            ) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!(
-                        "Failed to start LaneDriver (worker binding verification failed): {}",
-                        e
-                    );
+                    eprintln!("Failed to start worker adapter {}: {}", worker_adapter, e);
                     process::exit(1);
                 }
             };

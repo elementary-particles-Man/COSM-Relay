@@ -1,4 +1,5 @@
 use crate::adapters::codex::CodexAppServerClient;
+use crate::adapters::photon::{PhotonAdapterError, PhotonHttpWorker};
 use crate::core::envelope::Envelope;
 use crate::core::reducer::{Event, ReduceError, SideEffect};
 use crate::core::state::LaneState;
@@ -28,6 +29,53 @@ pub struct RelayRuntime {
 }
 
 impl RelayRuntime {
+    /// Dispatches an accepted task through a non-Codex worker adapter.
+    ///
+    /// PHOTON does not expose a resumable Codex thread id. The Relay still
+    /// records the same durable dispatch/bind events and uses a deterministic
+    /// local turn id so recovery and reporting keep the existing contract.
+    pub fn begin_photon_worker_turn(
+        &mut self,
+        lane_id: &LaneId,
+    ) -> Result<(TurnId, String, Envelope, TaskId, u64, RunId), String> {
+        let state = self.get_state(lane_id).ok_or("Lane not found")?.clone();
+        let active_task = state.active_task.ok_or("No active task on lane")?;
+        let task_env = state
+            .active_task_envelope
+            .ok_or("No active task envelope on lane")?;
+        let run_id = state.run_id.ok_or("No active run")?;
+        let epoch = state.binding_epoch;
+
+        self.handle_event(Event::DispatchIntentRecorded {
+            lane_id: lane_id.clone(),
+            binding_epoch: epoch,
+            run_id: run_id.clone(),
+            task_id: active_task.clone(),
+        })
+        .map_err(|e| format!("{:?}", e))?;
+
+        let material = format!("photon:{}:{}", run_id.as_str(), active_task.as_str());
+        let digest = Envelope::compute_sha256(&material);
+        let suffix = digest
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let turn_id_str = format!("photon-{suffix}");
+        let turn_id = TurnId::new(&turn_id_str).map_err(|e| format!("Invalid turn ID: {e}"))?;
+
+        self.handle_event(Event::WorkerTurnBound {
+            lane_id: lane_id.clone(),
+            binding_epoch: epoch,
+            run_id: run_id.clone(),
+            task_id: active_task.clone(),
+            turn_id: turn_id.clone(),
+        })
+        .map_err(|e| format!("{:?}", e))?;
+
+        Ok((turn_id, turn_id_str, task_env, active_task, epoch, run_id))
+    }
+
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
         Self {
             state_dir: state_dir.as_ref().to_path_buf(),
@@ -390,6 +438,232 @@ impl RelayRuntime {
 pub struct LaneDriver {
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// PHOTON-backed continuous worker driver. This is deliberately an adapter
+/// boundary: inference stays in the existing PHOTON runtime, while Relay owns
+/// task state, liveness, recovery, and report persistence.
+pub struct PhotonLaneDriver {
+    running: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PhotonLaneDriver {
+    pub fn spawn(runtime_arc: Arc<Mutex<RelayRuntime>>, lane_id: LaneId) -> std::io::Result<Self> {
+        let mut worker = PhotonHttpWorker::spawn_from_env().map_err(photon_io_error)?;
+        let running = Arc::new(AtomicBool::new(true));
+        let running_clone = running.clone();
+
+        let handle = thread::spawn(move || {
+            let mut restart_attempts = 0u8;
+            let mut next_restart_at = Instant::now();
+
+            while running_clone.load(Ordering::Relaxed) {
+                let phase = {
+                    let rt = runtime_arc.lock().unwrap();
+                    rt.get_state(&lane_id)
+                        .map(|state| state.phase)
+                        .unwrap_or(crate::core::state::Phase::Stopped)
+                };
+
+                if phase == crate::core::state::Phase::Stopped {
+                    break;
+                }
+
+                if !worker.is_alive() && Instant::now() >= next_restart_at && restart_attempts < 3 {
+                    match worker.start() {
+                        Ok(()) => {
+                            restart_attempts = 0;
+                            next_restart_at = Instant::now();
+                        }
+                        Err(error) => {
+                            restart_attempts = restart_attempts.saturating_add(1);
+                            let backoff_seconds = 1u64 << restart_attempts.min(3);
+                            next_restart_at = Instant::now() + Duration::from_secs(backoff_seconds);
+                            eprintln!(
+                                "PHOTON worker start/restart failed for lane {} (attempt {}/3): {}",
+                                lane_id.as_str(),
+                                restart_attempts,
+                                error
+                            );
+                        }
+                    }
+                }
+
+                let dispatch_setup = {
+                    let mut rt = runtime_arc.lock().unwrap();
+                    let should_dispatch = rt
+                        .get_state(&lane_id)
+                        .map(|state| {
+                            state.phase == crate::core::state::Phase::Accepted
+                                && !state.pause_requested
+                        })
+                        .unwrap_or(false);
+                    if should_dispatch && worker.is_alive() {
+                        match rt.begin_photon_worker_turn(&lane_id) {
+                            Ok(setup) => Some(setup),
+                            Err(error) => {
+                                eprintln!(
+                                    "Failed to dispatch PHOTON task for lane {}: {}",
+                                    lane_id.as_str(),
+                                    error
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((turn_id, turn_id_str, task_env, active_task, epoch, run_id)) =
+                    dispatch_setup
+                {
+                    let result = worker.complete(&task_env.payload_utf8);
+                    let mut rt = runtime_arc.lock().unwrap();
+                    match result {
+                        Ok(report_text) => {
+                            let _ = rt.complete_worker_turn(
+                                &lane_id,
+                                turn_id,
+                                &turn_id_str,
+                                &task_env,
+                                active_task,
+                                epoch,
+                                run_id,
+                                &report_text,
+                            );
+                        }
+                        Err(PhotonAdapterError::Http { status, message }) => {
+                            let _ = rt.record_worker_failed(
+                                &lane_id,
+                                turn_id,
+                                &turn_id_str,
+                                &task_env,
+                                active_task,
+                                epoch,
+                                run_id,
+                                &format!(
+                                    "{{\"status\":\"failed\",\"backend\":\"photon\",\"http_status\":{},\"error\":{:?}}}",
+                                    status, message
+                                ),
+                            );
+                        }
+                        Err(error) => {
+                            let _ = rt.record_worker_uncertain(
+                                &lane_id,
+                                turn_id,
+                                epoch,
+                                run_id,
+                                format!(
+                                    "PHOTON worker outcome uncertain; reconciliation required: {}",
+                                    error
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    let is_alive = worker.is_alive();
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_millis() as i64)
+                        .unwrap_or(0);
+                    let mut rt = runtime_arc.lock().unwrap();
+                    let (substate, active_task, worker_turn) = rt
+                        .get_state(&lane_id)
+                        .map(|state| {
+                            (
+                                state.execution_substate.clone(),
+                                state.active_task.clone(),
+                                state.worker_turn.clone(),
+                            )
+                        })
+                        .unwrap_or((crate::core::state::ExecutionSubstate::Executing, None, None));
+                    rt.update_worker_liveness(
+                        &lane_id,
+                        crate::core::state::WorkerLiveness {
+                            app_server_alive: is_alive,
+                            worker_pid: worker.child_pid(),
+                            app_server_connection_generation: worker.generation(),
+                            execution_substate: substate,
+                            active_task_id: active_task,
+                            active_turn_id: worker_turn,
+                            turn_started_at_ms: None,
+                            last_event_type: Some("photon_heartbeat".to_string()),
+                            last_event_at_ms: Some(now_ms),
+                            last_progress_at_ms: Some(now_ms),
+                            pending_approval_count: 0,
+                            awaiting_since_ms: None,
+                            awaiting_duration_sec: None,
+                            model_requested: Some(worker.model_id().to_string()),
+                            model_observed: Some(worker.model_id().to_string()),
+                            reasoning_effort_requested: None,
+                            reasoning_effort_observed: None,
+                            service_tier_requested: None,
+                            service_tier_observed: None,
+                            blocked_reason: if is_alive {
+                                None
+                            } else if restart_attempts >= 3 {
+                                Some("PHOTON worker restart attempts exhausted; reconcile or restart dispatcher".to_string())
+                            } else {
+                                Some("PHOTON worker is not alive; dispatcher is restarting".to_string())
+                            },
+                        },
+                    );
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+
+        Ok(Self {
+            running,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PhotonLaneDriver {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub enum WorkerDriver {
+    Codex(LaneDriver),
+    Photon(PhotonLaneDriver),
+}
+
+impl WorkerDriver {
+    pub fn spawn(
+        runtime_arc: Arc<Mutex<RelayRuntime>>,
+        lane_id: LaneId,
+        codex_bin_path: String,
+        adapter: &str,
+    ) -> std::io::Result<Self> {
+        match adapter {
+            "photon" | "photon_http" => {
+                PhotonLaneDriver::spawn(runtime_arc, lane_id).map(Self::Photon)
+            }
+            "codex" | "codex_app_server" => {
+                LaneDriver::spawn(runtime_arc, lane_id, codex_bin_path).map(Self::Codex)
+            }
+            other => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown worker adapter: {other}"),
+            )),
+        }
+    }
+}
+
+fn photon_io_error(error: PhotonAdapterError) -> std::io::Error {
+    std::io::Error::other(format!("PHOTON worker: {error}"))
 }
 
 impl LaneDriver {
