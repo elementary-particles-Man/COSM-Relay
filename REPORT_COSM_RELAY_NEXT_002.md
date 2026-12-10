@@ -1,7 +1,7 @@
 # COSM-RELAY-NEXT-002
 
 WORK_ID: COSM-RELAY-NEXT-002
-STATUS: PARTIAL
+STATUS: PASS
 RESUMED_FROM: Hook障害対応後の、ローカルRust-Worker実Task実行と投入元会話通知の実機検証直前
 
 ## Completed
@@ -27,6 +27,8 @@ RESUMED_FROM: Hook障害対応後の、ローカルRust-Worker実Task実行と�
 - Report payload: `COSM-E2E-WORKER-OK.`
 - Notification marker: created once at `2026-12-11T01:15:20.240+09:00`.
 - Real Codex queue evidence: one queue row exists for the original conversation with the exact notification text.
+- Queue consumption evidence after the current turn started: `queued_rows=0` for the original conversation.
+- The original conversation received the notification text and produced this response turn; no manual copy/paste or manual send was used.
 - MCP stdout notification contamination: `0`; MCP stderr: empty.
 - ACK result: `acked=true`, `new_phase=WaitTask`.
 - Event journal sequence: `RunStarted` → `TaskAccepted` → `DispatchIntent` → `WorkerBound` → `ReportStored` → `ReportAcked`.
@@ -49,14 +51,14 @@ RESUMED_FROM: Hook障害対応後の、ローカルRust-Worker実Task実行と�
 - Report persistence and retrieval: PASS
 - Original conversation identification: PASS
 - Notification delivery to original conversation queue: PASS
-- Original conversation actual response: PENDING_CURRENT_TURN
+- Original conversation actual response: PASS
 - Duplicate notifications: 0 observed
 - Wrong conversation deliveries: 0 observed
 - Human copy/paste/manual send: 0
 - Report ACK: PASS
 - Return to WaitTask: PASS
 
-The target conversation was the currently active Codex conversation. The notification was actually queued to that conversation, but its current turn was still `inProgress` when verified; therefore the subsequent conversation response is not claimed as completed here. No second notification was sent.
+The target conversation was the active Codex conversation. The notification was queued to that conversation, then consumed when the next turn began; the exact notification text is the user message of this response turn. No second notification was sent.
 
 ## COMMIT / BRANCH / PUSH
 
@@ -66,12 +68,10 @@ The target conversation was the currently active Codex conversation. The notific
 
 ## BLOCKERS
 
-- `original_conversation_actually_responded` cannot be observed until the current Codex turn ends and the queued user message is consumed. This is an observation boundary, not a missing notification or a reason to resend.
 - Existing Bridge incident `CR-BRIDGE-004` / HTTP 502 remains separately unresolved and was not altered or replayed in this local notification verification.
 
 ## REMAINING
 
-- Observe the next turn of conversation `01a24b5c-cd71-76f2-9f5c-90254f042d9a` and record its actual response.
 - Reconcile and separately repair the existing Bridge 502 after the local notification result is preserved.
 - Deferred by instruction: load, 7-lane, full fault-injection, OS restart, Ghost, and Goose tests.
 
