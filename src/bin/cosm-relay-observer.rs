@@ -167,7 +167,7 @@ fn request(s: &State, method: &str, a: &Value, time: u64) -> R<(Value, Option<Ch
                 return Err(err("task ID conflict"));
             }
             c.task = Some(Task { id:task_id.clone(),caller:id.clone(),worker,
-                payload,status:"working".into(),report:Value::Null,last_update:time,probe_at:None,alerted:false });
+                payload,status:"unconfirmed".into(),report:Value::Null,last_update:time,probe_at:None,alerted:false });
             c.activity = Some(record("task_recorded",&id,time,json!({"task_id":task_id})));
             json!({"task_id":task_id,"recorded":true,"dispatched_by_observer":false})
         }
@@ -328,7 +328,7 @@ fn tools()->Value {
             for k in ["actor_id","token"] { properties.insert(k.into(),json!({"type":"string"})); required.push(k); }
         }
         for &(k,t) in *fields { properties.insert(k.into(),json!({"type":t})); required.push(k); }
-        json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+        json!({"name":name,"description":description,"annotations":{"readOnlyHint":matches!(*name,"discover"|"get_task"|"inbox")},"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
     }).collect::<Vec<_>>())
 }
 fn mcp(dir:&Path)->R<()> {
@@ -385,5 +385,31 @@ mod tests {
         assert!(request(&s,"get_task",&denied,6).is_err());
         let mut bad=report;bad["status"]=json!("working");
         assert!(request(&s,"report",&bad,7).is_err());
+    }
+
+    #[test]
+    fn watchdog_and_journal_replay() {
+        let dir=std::env::temp_dir().join(format!("cosm-observer-test-{}",random().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let mut s=State::default();
+        let register=|s:&mut State| {
+            let (result,c)=request(s,"register",&json!({"pid":std::process::id(),"attributes":{},"preferences":{"return":"inbox"}}),1).unwrap();
+            s.commit(&dir,c.unwrap()).unwrap();result
+        };
+        let a=register(&mut s);let b=register(&mut s);
+        let (_,c)=request(&s,"record_task",&json!({"actor_id":a["actor_id"],"token":a["token"],"task_id":"t","worker_id":b["actor_id"],"payload":"test"}),1).unwrap();
+        s.commit(&dir,c.unwrap()).unwrap();
+        tick(&mut s,&dir,121).unwrap();
+        assert_eq!(s.notices.values().filter(|n|n.kind=="task_status_request").count(),1);
+        let seq=s.seq;
+        tick(&mut s,&dir,122).unwrap();
+        assert_eq!(s.seq,seq);
+        tick(&mut s,&dir,241).unwrap();
+        assert_eq!(s.notices.values().filter(|n|n.kind=="task_abnormal").count(),1);
+        let reloaded=State::open(&dir).unwrap();
+        assert_eq!(reloaded.seq,s.seq);
+        assert_eq!(reloaded.notices.len(),s.notices.len());
+        assert!(reloaded.tasks["t"].alerted);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
