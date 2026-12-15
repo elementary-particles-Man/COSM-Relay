@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +15,7 @@ const POLL: Duration = Duration::from_secs(60);
 const GRACE: u64 = 120;
 const MAX_LINE: u64 = 1024 * 1024;
 type R<T> = Result<T, Box<dyn std::error::Error>>;
+type ToolSpec = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
 fn err(msg: &str) -> Box<dyn std::error::Error> { io::Error::other(msg).into() }
 fn hash(s: &str) -> String { format!("{:x}", Sha256::digest(s.as_bytes())) }
@@ -206,7 +207,7 @@ fn request(s: &State, method: &str, a: &Value, time: u64) -> R<(Value, Option<Ch
         "inbox" => return Ok((json!({"notices":s.notices.values().filter(|n|n.to==id).collect::<Vec<_>>()}),None)),
         "ack" => {
             let n = field(a,"notice_id")?;
-            if !s.notices.get(n).is_some_and(|n|n.to==id) { return Err(err("unknown notice or not authorized")); }
+            if s.notices.get(n).is_none_or(|n| n.to != id) { return Err(err("unknown notice or not authorized")); }
             c.ack = Some(n.into());
             c.activity = Some(record("notice_ack",&id,time,json!({"notice_id":n})));
             json!({"ok":true})
@@ -262,13 +263,37 @@ fn read_line(r: impl BufRead) -> R<String> {
     if line.len() as u64 > MAX_LINE || !line.ends_with('\n') { return Err(err("invalid or oversized frame")); }
     Ok(line)
 }
+fn bind_observer_socket(sock: &Path) -> io::Result<UnixListener> {
+    match UnixListener::bind(sock) {
+        Ok(listener) => Ok(listener),
+        Err(bind_error) if bind_error.kind() == io::ErrorKind::AddrInUse => {
+            let metadata = fs::symlink_metadata(sock)?;
+            if !metadata.file_type().is_socket() {
+                return Err(bind_error);
+            }
+            match UnixStream::connect(sock) {
+                Ok(_) => Err(bind_error),
+                Err(probe_error)
+                    if matches!(
+                        probe_error.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) => {
+                        fs::remove_file(sock)?;
+                        UnixListener::bind(sock)
+                    }
+                Err(_) => Err(bind_error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
 fn serve(dir: &Path) -> R<()> {
     fs::create_dir_all(dir)?;
     let md=fs::symlink_metadata(dir)?;
     if !md.is_dir() || md.permissions().mode() & 0o077 != 0 { return Err(err("state directory must be private (0700)")); }
-    // No automatic removal of an existing socket: prevents a second writer.
+    // A live socket is preserved; a refused connection identifies a stale socket.
     let sock=dir.join("observer.sock");
-    let listener=UnixListener::bind(&sock)?;
+    let listener=bind_observer_socket(&sock)?;
     struct SocketGuard(PathBuf);
     impl Drop for SocketGuard { fn drop(&mut self) { let _=fs::remove_file(&self.0); } }
     let _guard=SocketGuard(sock);
@@ -309,7 +334,7 @@ fn call(dir:&Path,tool:&str,args:Value)->R<Value> {
     Ok(serde_json::from_str(&line)?)
 }
 fn tools()->Value {
-    let specs: &[(&str,&str,&[(&str,&str)])]=&[
+    let specs: &[ToolSpec]=&[
         ("discover","Discover the local observer.",&[]),
         ("register","Opt in; PID is a claim, not authentication.",&[("pid","integer"),("attributes","object"),("preferences","object")]),
         ("heartbeat","Report agent liveness.",&[("status","string")]),
@@ -411,5 +436,35 @@ mod tests {
         assert_eq!(reloaded.notices.len(),s.notices.len());
         assert!(reloaded.tasks["t"].alerted);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_socket_is_recovered_without_replacing_active_server() {
+        let dir = std::env::temp_dir().join(format!("cosm-observer-socket-{}", random().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let sock = dir.join("observer.sock");
+
+        let active = bind_observer_socket(&sock).unwrap();
+        assert!(bind_observer_socket(&sock).is_err());
+        drop(active);
+
+        let recovered = bind_observer_socket(&sock).unwrap();
+        drop(recovered);
+        fs::remove_file(sock).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn changed_process_identity_is_rejected() {
+        let mut state = State::default();
+        let actor = register(&mut state);
+        let actor_id = actor["actor_id"].as_str().unwrap();
+        state.actors.get_mut(actor_id).unwrap().identity.push_str(":stale");
+        let args = json!({
+            "actor_id": actor["actor_id"],
+            "token": actor["token"],
+            "status": "alive"
+        });
+        assert!(request(&state, "heartbeat", &args, 2).is_err());
     }
 }
