@@ -5,9 +5,14 @@ edition = "2021"
 
 [dependencies]
 cosm_langp = { path = "../COSM-Lang/src/cosm_langp" }
+memlib2ai-core = { path = "../COSM-BRG-ECO/MemLib2AI", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sha2 = "0.10"
+
+[features]
+default = []
+mla-tmpfs-core = ["dep:memlib2ai-core"]
 
 [lib]
 name = "cosm_relay"

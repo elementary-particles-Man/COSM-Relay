@@ -49,8 +49,12 @@ fn real_langp_fragmented_frame_roundtrip_through_relay() {
     assert_eq!(rebuilt.flags, F_ENC);
     assert_eq!(rebuilt.payload, original);
 
-    // Delivery state is separate from record state.
+    // Delivery state is separate from record state; CLEAR ack releases frame bytes & record.
     assert!(core.clear_ack(0));
-    assert_eq!(core.records()[0].state, cosm_relay::langp_delivery::DeliveryState::Recorded);
-    assert_eq!(core.records()[1].state, cosm_relay::langp_delivery::DeliveryState::DeliveredUnrecorded);
+    assert_eq!(core.recorded_count(), 1);
+    assert_eq!(core.records().len(), fragments.len() - 1);
+    assert_eq!(core.records()[0].seq, 1);
+    assert_eq!(core.records()[0].state, cosm_relay::langp_delivery::DeliveryState::DeliveredUnrecorded);
+    let actual_bytes: usize = core.records().iter().map(|r| r.frame.len()).sum();
+    assert_eq!(core.pending_bytes(), actual_bytes);
 }

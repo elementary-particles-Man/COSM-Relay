@@ -16,6 +16,7 @@ pub enum MlaHttpError {
     Protocol,
     Unauthorized,
     Other(u16),
+    JsonRpc(i64),
 }
 
 pub struct MlaHttpClient {
@@ -49,7 +50,32 @@ impl MlaHttpClient {
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
         let (status, resp) = self.request("POST", "/mcp", Some(body), Some("application/json"))?;
         match status {
-            200 => Ok(resp),
+            200 => {
+                let value: serde_json::Value =
+                    serde_json::from_str::<serde_json::Value>(&resp)
+                        .map_err(|_| MlaHttpError::Protocol)?;
+                let obj = value
+                    .as_object()
+                    .ok_or(MlaHttpError::Protocol)?;
+                if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+                    return Err(MlaHttpError::Protocol);
+                }
+                if let Some(err) = obj.get("error") {
+                    if !err.is_null() {
+                        let code = err
+                            .get("code")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(-32603);
+                        return Err(MlaHttpError::JsonRpc(code));
+                    }
+                }
+                if let Some(result) = obj.get("result") {
+                    if !result.is_null() {
+                        return Ok(resp);
+                    }
+                }
+                Err(MlaHttpError::Protocol)
+            }
             401 => Err(MlaHttpError::Unauthorized),
             _ => Err(MlaHttpError::Other(status)),
         }
@@ -90,7 +116,10 @@ impl MlaHttpClient {
 
         let mut reader = BufReader::new(stream);
         let mut status_line = String::new();
-        reader.read_line(&mut status_line).map_err(|_| MlaHttpError::Protocol)?;
+        let n = reader.read_line(&mut status_line).map_err(|_| MlaHttpError::Protocol)?;
+        if n == 0 {
+            return Err(MlaHttpError::Protocol);
+        }
         let status: u16 = status_line
             .split_whitespace()
             .nth(1)
@@ -100,8 +129,11 @@ impl MlaHttpClient {
         let mut content_length: Option<usize> = None;
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line).map_err(|_| MlaHttpError::Protocol)?;
-            if line == "\r\n" {
+            let n = reader.read_line(&mut line).map_err(|_| MlaHttpError::Protocol)?;
+            if n == 0 {
+                return Err(MlaHttpError::Protocol);
+            }
+            if line == "\r\n" || line == "\n" {
                 break;
             }
             let lower = line.to_lowercase();
@@ -124,6 +156,28 @@ impl MlaHttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn spawn_mock(response: String) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+        });
+        port
+    }
+
+    fn mock_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
 
     #[test]
     fn real_mla_health_endpoint() {
@@ -138,5 +192,38 @@ mod tests {
         let mut client = MlaHttpClient::new("127.0.0.1", 18130);
         client.token = None;
         assert_eq!(client.mcp_initialize(), Err(MlaHttpError::Unauthorized));
+    }
+
+    #[test]
+    fn header_eof_returns_protocol_error() {
+        let port = spawn_mock("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n".to_string());
+        let client = MlaHttpClient::new("127.0.0.1", port);
+        assert_eq!(client.health(), Err(MlaHttpError::Protocol));
+    }
+
+    #[test]
+    fn mcp_http_200_with_jsonrpc_error_is_rejected() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad"}}"#;
+        let port = spawn_mock(mock_response(body));
+        let mut client = MlaHttpClient::new("127.0.0.1", port);
+        client.token = None;
+        assert_eq!(client.mcp_initialize(), Err(MlaHttpError::JsonRpc(-32602)));
+    }
+
+    #[test]
+    fn mcp_http_200_with_invalid_json_is_protocol_error() {
+        let port = spawn_mock(mock_response("not json"));
+        let mut client = MlaHttpClient::new("127.0.0.1", port);
+        client.token = None;
+        assert_eq!(client.mcp_initialize(), Err(MlaHttpError::Protocol));
+    }
+
+    #[test]
+    fn mcp_http_200_with_valid_result_succeeds() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let port = spawn_mock(mock_response(body));
+        let mut client = MlaHttpClient::new("127.0.0.1", port);
+        client.token = None;
+        assert_eq!(client.mcp_initialize().unwrap(), body);
     }
 }

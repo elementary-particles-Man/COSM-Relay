@@ -80,19 +80,31 @@ pub struct DeliveryCore<T: Transport> {
     next_seq: u64,
     records: Vec<Record>,
     pending_bytes: usize,
+    recorded_count: usize,
 }
 
 impl<T: Transport> DeliveryCore<T> {
     pub fn new(config: DeliveryConfig, transport: T) -> Self {
-        Self { config, transport, next_seq: 0, records: Vec::new(), pending_bytes: 0 }
+        Self {
+            config,
+            transport,
+            next_seq: 0,
+            records: Vec::new(),
+            pending_bytes: 0,
+            recorded_count: 0,
+        }
     }
 
     pub fn records(&self) -> &[Record] {
         &self.records
     }
 
-    fn pending_bytes(&self) -> usize {
+    pub fn pending_bytes(&self) -> usize {
         self.pending_bytes
+    }
+
+    pub fn recorded_count(&self) -> usize {
+        self.recorded_count
     }
 
     /// Accepts one explicit bidirectional delivery request.
@@ -105,12 +117,16 @@ impl<T: Transport> DeliveryCore<T> {
         frame: &[u8],
     ) -> Result<u64, DeliveryError> {
         validate_frame(frame)?;
-        if self.pending_bytes() + frame.len() > self.config.max_pending_bytes {
+        let new_pending = self
+            .pending_bytes
+            .checked_add(frame.len())
+            .ok_or(DeliveryError::CapacityExceeded)?;
+        if new_pending > self.config.max_pending_bytes {
             return Err(DeliveryError::CapacityExceeded);
         }
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.pending_bytes += frame.len();
+        self.pending_bytes = new_pending;
         let outcome = self.transport.send(to, frame);
         let state = match outcome {
             DeliveryOutcome::Delivered => DeliveryState::DeliveredUnrecorded,
@@ -131,12 +147,16 @@ impl<T: Transport> DeliveryCore<T> {
     /// A record failure never triggers redelivery; delivery state is unchanged
     /// by this call except for the targeted record.
     pub fn clear_ack(&mut self, seq: u64) -> bool {
-        if let Some(record) = self.records.iter_mut().find(|r| r.seq == seq) {
-            if record.state == DeliveryState::DeliveredUnrecorded {
-                record.state = DeliveryState::Recorded;
-                self.pending_bytes = self.pending_bytes.saturating_sub(record.frame.len());
-                return true;
-            }
+        if let Some(index) = self
+            .records
+            .iter()
+            .position(|r| r.seq == seq && r.state == DeliveryState::DeliveredUnrecorded)
+        {
+            self.pending_bytes =
+                self.pending_bytes.saturating_sub(self.records[index].frame.len());
+            self.records.remove(index);
+            self.recorded_count = self.recorded_count.saturating_add(1);
+            return true;
         }
         false
     }
@@ -222,7 +242,9 @@ mod tests {
         assert!(!c.clear_ack(99));
         assert_eq!(c.records()[0].state, DeliveryState::DeliveredUnrecorded);
         assert!(c.clear_ack(0));
-        assert_eq!(c.records()[0].state, DeliveryState::Recorded);
+        assert!(c.records().is_empty());
+        assert_eq!(c.pending_bytes(), 0);
+        assert_eq!(c.recorded_count(), 1);
         // Recorded delivery is not redelivered on later acks.
         assert!(!c.clear_ack(0));
     }
@@ -232,5 +254,19 @@ mod tests {
         let mut c = core(DeliveryOutcome::Delivered, 1024);
         assert_eq!(c.deliver("a", "b", &[0x08, 0x00, 0x00, 0x01]), Err(DeliveryError::InvalidFrame));
         assert!(c.records().is_empty());
+    }
+
+    #[test]
+    fn sustained_delivery_releases_memory_and_matches_counter() {
+        let frame = encode_phase0_frame(0x08, 0, b"x").unwrap();
+        let mut c = core(DeliveryOutcome::Delivered, 1024 * 1024);
+        for i in 0..10_000u64 {
+            let seq = c.deliver("a", "b", &frame).unwrap();
+            assert_eq!(seq, i);
+            assert!(c.clear_ack(seq));
+        }
+        assert!(c.records().is_empty());
+        assert_eq!(c.pending_bytes(), 0);
+        assert_eq!(c.recorded_count(), 10_000);
     }
 }

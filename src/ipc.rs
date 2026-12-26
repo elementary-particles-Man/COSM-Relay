@@ -177,19 +177,104 @@ impl Drop for IpcServer {
     }
 }
 
+/// Windows / non-Unix IPC transport using loopback TCP + endpoint descriptor file.
+/// Writes `127.0.0.1:<port>` into `socket_path` and cleans it up on `stop`/`Drop`.
 #[cfg(not(unix))]
 impl IpcServer {
-    pub fn start<H>(_socket_path: PathBuf, _handler: H) -> std::io::Result<Self>
+    pub fn start<H>(socket_path: PathBuf, handler: H) -> std::io::Result<Self>
     where
         H: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
     {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unix-domain IPC sockets are unavailable on this platform",
-        ))
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::time::Duration;
+
+        if let Some(parent) = socket_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        if socket_path.exists() {
+            let content = fs::read_to_string(&socket_path).unwrap_or_default();
+            let alive = content
+                .trim()
+                .parse::<SocketAddr>()
+                .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok())
+                .unwrap_or(false);
+            if alive {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "IPC endpoint already in use",
+                ));
+            }
+            let _ = fs::remove_file(&socket_path);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        fs::write(&socket_path, addr.to_string())?;
+
+        let running = Arc::new(AtomicBool::new(true));
+        let running_clone = Arc::clone(&running);
+        let handler_arc = Arc::new(handler);
+
+        let handle = thread::spawn(move || {
+            while running_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let h = Arc::clone(&handler_arc);
+                        thread::spawn(move || {
+                            let Ok(mut writer) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            if let Ok(n) = reader.read_line(&mut line) {
+                                if n > 0 {
+                                    if let Ok(req) = serde_json::from_str::<IpcRequest>(line.trim()) {
+                                        let resp = h(req);
+                                        if let Ok(json) = serde_json::to_string(&resp) {
+                                            let _ = writer.write_all(json.as_bytes());
+                                            let _ = writer.write_all(b"\n");
+                                            let _ = writer.flush();
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            socket_path,
+            running,
+            handle: Some(handle),
+        })
     }
 
-    pub fn stop(&mut self) {}
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 pub struct IpcClient;
@@ -214,10 +299,21 @@ impl IpcClient {
 
 #[cfg(not(unix))]
 impl IpcClient {
-    pub fn send(_socket_path: &Path, _req: IpcRequest) -> std::io::Result<IpcResponse> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unix-domain IPC sockets are unavailable on this platform",
-        ))
+    pub fn send(socket_path: &Path, req: IpcRequest) -> std::io::Result<IpcResponse> {
+        use std::net::TcpStream;
+
+        let content = fs::read_to_string(socket_path)?;
+        let addr = content.trim();
+        let mut stream = TcpStream::connect(addr)?;
+        let json = serde_json::to_string(&req)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        stream.write_all(json.as_bytes())?;
+        stream.write_all(b"\n")?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        serde_json::from_str::<IpcResponse>(line.trim())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 }
