@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +81,7 @@ pub struct IpcServer {
     handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl IpcServer {
     pub fn start<H>(socket_path: PathBuf, handler: H) -> std::io::Result<Self>
     where
@@ -167,14 +170,31 @@ impl IpcServer {
     }
 }
 
+#[cfg(unix)]
 impl Drop for IpcServer {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(not(unix))]
+impl IpcServer {
+    pub fn start<H>(_socket_path: PathBuf, _handler: H) -> std::io::Result<Self>
+    where
+        H: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix-domain IPC sockets are unavailable on this platform",
+        ))
+    }
+
+    pub fn stop(&mut self) {}
+}
+
 pub struct IpcClient;
 
+#[cfg(unix)]
 impl IpcClient {
     pub fn send(socket_path: &Path, req: IpcRequest) -> std::io::Result<IpcResponse> {
         let mut stream = UnixStream::connect(socket_path)?;
@@ -189,5 +209,15 @@ impl IpcClient {
         let resp: IpcResponse = serde_json::from_str(resp_line.trim())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         Ok(resp)
+    }
+}
+
+#[cfg(not(unix))]
+impl IpcClient {
+    pub fn send(_socket_path: &Path, _req: IpcRequest) -> std::io::Result<IpcResponse> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix-domain IPC sockets are unavailable on this platform",
+        ))
     }
 }
