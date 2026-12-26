@@ -697,18 +697,22 @@ fn main() {
                 ipc_servers.push(ipc_server);
             }
 
-            // Start the selected worker adapter for the primary lane. PHOTON is
-            // selected when its launcher is configured; Codex remains the
-            // explicit and automatic compatibility path otherwise.
+            // Start only an explicitly selected external worker adapter. The
+            // Relay itself never selects or runs an AI worker implicitly.
+            // Missing selection is a deterministic configuration error.
             let codex_bin =
                 env::var("CODEX_BIN").unwrap_or_else(|_| "/home/flux/.local/bin/codex".to_string());
-            let worker_adapter = env::var("COSM_RELAY_WORKER_ADAPTER").unwrap_or_else(|_| {
-                if env::var_os("COSM_RELAY_PHOTON_LAUNCHER").is_some() {
-                    "photon_http".to_string()
-                } else {
-                    "codex_app_server".to_string()
+            let worker_adapter = match cosm_relay::runtime::explicit_worker_adapter(
+                env::var("COSM_RELAY_WORKER_ADAPTER").ok(),
+            ) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    eprintln!(
+                        "COSM-Relay configuration error: {error}; no AI worker is selected implicitly"
+                    );
+                    process::exit(1);
                 }
-            });
+            };
             let _driver = match WorkerDriver::spawn(
                 runtime_arc.clone(),
                 lane_id.clone(),

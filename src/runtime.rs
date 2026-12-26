@@ -640,6 +640,18 @@ pub enum WorkerDriver {
     Photon(PhotonLaneDriver),
 }
 
+/// Resolve the worker boundary without selecting an inference backend.
+///
+/// The Relay is deterministic infrastructure. A worker is an external
+/// execution endpoint and must be selected by an explicit deployment setting;
+/// an unset setting must never silently choose an AI runtime.
+pub fn explicit_worker_adapter(value: Option<String>) -> Result<String, &'static str> {
+    match value {
+        Some(adapter) if !adapter.trim().is_empty() => Ok(adapter),
+        _ => Err("COSM_RELAY_WORKER_ADAPTER must be explicitly configured"),
+    }
+}
+
 impl WorkerDriver {
     pub fn spawn(
         runtime_arc: Arc<Mutex<RelayRuntime>>,
@@ -915,5 +927,29 @@ impl LaneDriver {
 impl Drop for LaneDriver {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod worker_adapter_tests {
+    use super::explicit_worker_adapter;
+
+    #[test]
+    fn worker_adapter_requires_explicit_configuration() {
+        assert!(explicit_worker_adapter(None).is_err());
+        assert!(explicit_worker_adapter(Some("".to_string())).is_err());
+        assert!(explicit_worker_adapter(Some("   ".to_string())).is_err());
+    }
+
+    #[test]
+    fn worker_adapter_preserves_explicit_external_endpoint() {
+        assert_eq!(
+            explicit_worker_adapter(Some("photon_http".to_string())).unwrap(),
+            "photon_http"
+        );
+        assert_eq!(
+            explicit_worker_adapter(Some("codex_app_server".to_string())).unwrap(),
+            "codex_app_server"
+        );
     }
 }
