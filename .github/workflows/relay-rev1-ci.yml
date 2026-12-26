@@ -1,0 +1,21 @@
+name: Relay Rev1 verification
+on:
+  push:
+    branches: [cosm-relay-rev1-implementation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rust-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rev1
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --version
+      - run: cargo test --workspace

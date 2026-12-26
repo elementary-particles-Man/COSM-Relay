@@ -1,0 +1,7 @@
+[package]
+name = "relay-clear"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+relay-core.workspace = true

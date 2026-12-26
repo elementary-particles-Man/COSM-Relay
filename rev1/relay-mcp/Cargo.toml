@@ -1,0 +1,8 @@
+[package]
+name = "relay-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+relay-core.workspace = true
+tokio.workspace = true

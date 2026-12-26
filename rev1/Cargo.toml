@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["relay-core", "relay-clear", "relay-mcp", "relay-runtime"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde_json = "1.0"
+tokio = { version = "1", features = ["io-util", "io-std", "process", "rt", "macros", "time", "sync"] }
+getrandom = "0.2"
+relay-core = { path = "relay-core" }
+relay-clear = { path = "relay-clear" }
+relay-mcp = { path = "relay-mcp" }

@@ -1,0 +1,11 @@
+[package]
+name = "relay-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+relay-core.workspace = true
+relay-clear.workspace = true
+relay-mcp.workspace = true
+tokio.workspace = true
+getrandom.workspace = true
