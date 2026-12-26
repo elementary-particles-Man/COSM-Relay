@@ -91,3 +91,5 @@ impl SseReader{
         Ok((events,std::mem::take(&mut self.event)))
     }
 }
+
+pub mod http;

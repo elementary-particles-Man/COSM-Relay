@@ -6,3 +6,8 @@ edition.workspace = true
 [dependencies]
 relay-core.workspace = true
 tokio.workspace = true
+# Direct HTTP/1.1 over local TCP; TLS and authentication terminate externally.
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"

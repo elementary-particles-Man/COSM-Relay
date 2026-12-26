@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Rev.1 stdio relay runtime. CLEAR IPC and Streamable HTTP network binding are
+//! Rev.1 stdio relay runtime. CLEAR IPC and complete inbound Streamable HTTP binding are
 //! deliberately not fabricated here. The caller owns the authenticated entry,
 //! process lifetime, real CLEAR adapter and orderly shutdown.
 use relay_core::{Direction, Error, Record, Session, State, Limits, Transport, Registry};
@@ -47,7 +47,7 @@ impl Connection {
         let mut j=journal.lock().map_err(|_|Error::BadState)?;
         if j.connections>=j.limits.connections || j.spool.phase(endpoint)==Some(Phase::Blocked){return Err(Error::Capacity)}
         // Retain room for two incomplete input buffers and disconnect records.
-        let bytes=j.limits.max_frame.checked_mul(2).and_then(|v|v.checked_add(4096)).ok_or(Error::Overflow)?;
+        let bytes=j.limits.max_frame.checked_mul(2).and_then(|v|v.checked_add(12288)).ok_or(Error::Overflow)?;
         j.reserve(bytes,3)?;j.connections+=1;drop(j);
         Ok(Self{journal,bytes,count:3})
     }

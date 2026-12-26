@@ -29,7 +29,11 @@ interpreted. Methods and string IDs have explicit 4096-byte metadata limits;
 IDs are not reused in a connection (bounded by max_ids). On expiry/disconnect
 the relay does not retry a tool call. Stdio records retain the LF delimiter;
 the JSON parser accepts its whitespace. SSE parser retains wire bytes and
-reconstructs event data; Streamable HTTP network integration is **not yet implemented**.
+reconstructs event data. The HTTP/1.1 outbound adapter supports a fixed local
+TCP destination behind external TLS/authentication, POST/GET/DELETE, session
+headers and bounded response chunks. The full inbound Streamable HTTP server,
+session mapping and SSE integration with the record/delivery state machine
+are **not yet implemented**.
 
 CLEAR is exposed as an adapter trait, not a substitute CLEAR service. Production
 IPC, authentication and actual durable confirmation require the approved CLEAR
