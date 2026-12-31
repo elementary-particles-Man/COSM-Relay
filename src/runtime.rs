@@ -5,24 +5,25 @@
 //!   - `PresenceRegistry` (volatile subjects/connections & nicknames)
 //!   - `DeliveryKernel` (opaque LangP delivery, zero history retention)
 //!   - `MlaStaging` (in-flight tmpfs transaction staging, released immediately)
-//!   - `ClearCheckpointClient` (minimal progress markers only, bounded queue)
+//!   - `ClearCheckpointWorker` (minimal progress markers on background thread)
 //!   - Reconnect reconciliation helper ("where we left off") without auto-resend.
+//!
+//! P3: A staging release failure AFTER successful delivery is reported separately
+//!     in `DeliveryResult::staging_release_error` and never misreported as `NotDelivered`.
+//!     Only `DeliveryOutcome::Delivered` advances the volatile `last_seq` tracker.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::checkpoint::{CheckpointNotice, ClearCheckpointClient, ProgressPosition};
-use crate::core::{
-    CoreError, DeliveryKernel, DeliveryReceipt, Direction,
-};
+use crate::checkpoint::{CheckpointNotice, ClearCheckpointWorker, ProgressPosition};
+use crate::core::{CoreError, DeliveryKernel, DeliveryOutcome, DeliveryReceipt, Direction};
 use crate::gate::{LanGate, SubjectIdentity};
 use crate::presence::{PresenceNotification, PresenceRegistry};
 use crate::staging::{LangTmpfsPort, MlaStaging, StagingError};
 
-/// Reconciliation answer for reconnecting peers:
-/// "Where did you get to?" / "Here is what I remember." / "Resume from here."
-/// Never triggers automatic resend or rewind.
+pub const MAX_TRACKED_CONVS: usize = 4096;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileReport {
     pub conv: String,
@@ -42,6 +43,9 @@ pub enum RuntimeError {
 pub struct DeliveryResult {
     pub receipt: DeliveryReceipt,
     pub checkpoint: CheckpointNotice,
+    /// Separate from delivery outcome: true delivery is never downgraded to failure
+    /// if post-delivery MLA cleanup encounters an error (P3).
+    pub staging_release_error: Option<String>,
 }
 
 pub struct RelayRuntime<P: LangTmpfsPort> {
@@ -50,8 +54,8 @@ pub struct RelayRuntime<P: LangTmpfsPort> {
     pub kernel: DeliveryKernel,
     pub staging: MlaStaging<P>,
     #[cfg(unix)]
-    pub checkpoint: Option<ClearCheckpointClient>,
-    /// Volatile last-observed seq per (dest, conv) — zero body retention.
+    pub checkpoint_worker: Option<ClearCheckpointWorker>,
+    /// Bounded volatile last-delivered seq per (dest, conv) — zero body retention.
     last_seq: BTreeMap<(String, String), u64>,
     tx_counter: u64,
 }
@@ -61,7 +65,7 @@ impl<P: LangTmpfsPort> RelayRuntime<P> {
         gate: LanGate,
         max_in_flight_bytes: usize,
         staging: MlaStaging<P>,
-        #[cfg(unix)] checkpoint: Option<ClearCheckpointClient>,
+        #[cfg(unix)] checkpoint_worker: Option<ClearCheckpointWorker>,
     ) -> Self {
         Self {
             gate,
@@ -69,7 +73,7 @@ impl<P: LangTmpfsPort> RelayRuntime<P> {
             kernel: DeliveryKernel::new(max_in_flight_bytes),
             staging,
             #[cfg(unix)]
-            checkpoint,
+            checkpoint_worker,
             last_seq: BTreeMap::new(),
             tx_counter: 0,
         }
@@ -90,8 +94,19 @@ impl<P: LangTmpfsPort> RelayRuntime<P> {
         self.presence.disconnect(session_id)
     }
 
+    fn record_delivered_seq(&mut self, dest: &str, conv: &str, seq: u64) {
+        let key = (dest.to_string(), conv.to_string());
+        if !self.last_seq.contains_key(&key) && self.last_seq.len() >= MAX_TRACKED_CONVS {
+            if let Some(oldest) = self.last_seq.keys().next().cloned() {
+                self.last_seq.remove(&oldest);
+            }
+        }
+        self.last_seq.insert(key, seq);
+    }
+
     /// Stage opaque frame in MLA tmpfs, deliver verbatim, release MLA immediately
-    /// (never wait for CLEAR), and enqueue ONLY a minimal progress marker.
+    /// (never wait for CLEAR), and submit ONLY a minimal progress marker to the
+    /// decoupled CLEAR worker.
     pub fn relay_frame<F>(
         &mut self,
         conv: &str,
@@ -103,7 +118,7 @@ impl<P: LangTmpfsPort> RelayRuntime<P> {
         send_fn: F,
     ) -> Result<DeliveryResult, RuntimeError>
     where
-        F: FnOnce(&str, &[u8]) -> crate::core::DeliveryOutcome,
+        F: FnOnce(&str, &[u8]) -> DeliveryOutcome,
     {
         self.tx_counter = self.tx_counter.saturating_add(1);
         let tx_id = format!("tx-{}", self.tx_counter);
@@ -123,22 +138,23 @@ impl<P: LangTmpfsPort> RelayRuntime<P> {
         // 2. Deliver verbatim via DeliveryKernel.
         let deliver_res = self.kernel.deliver_once(conv, msg, from, to, &staged, send_fn);
 
-        // 3. Release MLA tmpfs IMMEDIATELY — NEVER hold body for CLEAR ack!
-        let release_res = self.staging.release_tx(&tx_id);
+        // 3. Release MLA tmpfs IMMEDIATELY — NEVER hold body for CLEAR ack.
+        // P3: Do NOT confuse post-delivery release error with delivery failure.
+        let release_err = self.staging.release_tx(&tx_id).err().map(|e| e.to_string());
         let receipt = match deliver_res {
             Ok(r) => r,
             Err(e) => return Err(RuntimeError::Core(e)),
         };
-        release_res.map_err(RuntimeError::Staging)?;
 
-        // 4. Record volatile last sequence number (no body retained).
-        self.last_seq
-            .insert((to.to_string(), conv.to_string()), receipt.seq);
+        // 4. P3: Only `Delivered` advances the volatile last-delivered seq tracker.
+        if receipt.outcome == DeliveryOutcome::Delivered {
+            self.record_delivered_seq(to, conv, receipt.seq);
+        }
 
-        // 5. Enqueue ONLY minimal progress marker to bounded CLEAR client.
+        // 5. Submit ONLY minimal progress marker to decoupled background CLEAR worker.
         #[cfg(unix)]
-        let checkpoint = match self.checkpoint.as_mut() {
-            Some(client) => client.enqueue(receipt.to_progress_marker(dir)),
+        let checkpoint = match self.checkpoint_worker.as_ref() {
+            Some(worker) => worker.submit(receipt.to_progress_marker(dir)),
             None => CheckpointNotice::Disabled,
         };
         #[cfg(not(unix))]
@@ -147,31 +163,15 @@ impl<P: LangTmpfsPort> RelayRuntime<P> {
         Ok(DeliveryResult {
             receipt,
             checkpoint,
+            staging_release_error: release_err,
         })
     }
 
-    /// Reconnect reconciliation ("what do you remember?"). Never auto-resends.
-    pub fn reconcile(
-        &mut self,
-        dest: &str,
-        conv: &str,
-        peer_known_seq: u64,
-    ) -> ReconcileReport {
+    pub fn reconcile(&mut self, dest: &str, conv: &str, peer_known_seq: u64) -> ReconcileReport {
         let remembered = self
             .last_seq
             .get(&(dest.to_string(), conv.to_string()))
             .copied();
-        #[cfg(unix)]
-        let clear_position = match self.checkpoint.as_mut() {
-            Some(c) => {
-                let log_name = format!("relay-{}-{}", dest, conv);
-                c.query_progress_position(&log_name)
-            }
-            None => ProgressPosition::Unknown,
-        };
-        #[cfg(not(unix))]
-        let clear_position = ProgressPosition::Unknown;
-
         let suggested_resume_seq = match remembered {
             Some(r) => peer_known_seq.min(r).saturating_add(1),
             None => peer_known_seq.saturating_add(1),
@@ -180,7 +180,7 @@ impl<P: LangTmpfsPort> RelayRuntime<P> {
             conv: conv.to_string(),
             peer_known_seq,
             relay_remembered_seq: remembered,
-            clear_position,
+            clear_position: ProgressPosition::Unknown,
             suggested_resume_seq,
             auto_resend: false,
         }
