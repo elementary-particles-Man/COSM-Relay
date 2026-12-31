@@ -4,36 +4,87 @@
 
 COSM-Lang による存在間通信のための、完全 Rust・完全決定論・Linux 先行の双方向配送基盤です。
 
+## ネットワーク基本方針（LAN共有最優先）
+
+- 標準待受アドレス: `0.0.0.0`（ループバック限定を既定値にしない）
+- MCP 標準ポート: `18100`（`http://0.0.0.0:18100/mcp`）
+- MLA 標準ポート: `18000`（`http://0.0.0.0:18000`）
+- 標準プロファイル: `lan`
+
+LAN 内の他端末・他 AI・他プロセスからの接続・配送を通常運用とします。
+
 ## 構成
 
+- `config/cosm-relay.json`: 同梱の標準 JSON 設定ファイル
+- `src/config.rs`: JSON 設定読込・厳格検証（未知フィールド拒否、平文資格情報格納禁止、異常時の自動降格なし）
 - `src/core.rs`: LangP wire 検証（`TOKEN:u8 | FLAGS:u8 | LEN:u16be | PAYLOAD`）、明示宛先配送、配送/意味受理/実行結果の分離、自動再送禁止
 - `src/gate.rs`: 門番（LAN プロファイル、既定 WAN 非公開、自己申告/認証済み識別子の分離、WAN ゼロトラスト拡張境界）
 - `src/presence.rs`: 揮発性人数把握（主体数/接続数分離、切断時即解放）・呼称優先順位（1.本人希望 2.人間側表示設定 3.識別用暫定表示）・重複通知
 - `src/staging.rs`: MLA `LangTmpfsContract` 接続（処理中トランザクションのみ保持、配送後即解放）
-- `src/checkpoint.rs`: `COSM-CLEAR` (`89ee1e9`) Linux UDS 最小進行記録（本文・資格・呼称の強制永続化なし、有界キュー、サービス資格認証＋`<REDACTED>`、`PendingTicket` は非確定）
-- `src/transport.rs`: 実 MCP JSON-RPC 2.0 / LangP 双方向 TCP トランスポート（タイムアウト分離）
+- `src/checkpoint.rs`: `COSM-CLEAR` (`89ee1e9`) Linux UDS 最小進行記録（ロック分離、本文・資格・呼称の強制永続化なし、有界キュー、サービス資格認証＋`<REDACTED>`）
+- `src/transport.rs`: 双方向 TCP JSON-RPC 2.0 / LangP トランスポート（静的/動的経路分離、呼称メールボックス `relay/poll_notices`、再接続認識照合 `relay/sync`）
 - `src/runtime.rs`: 統合ランタイム・再接続認識照合支援（自動再送・巻き戻しなし）
-- `src/main.rs`: CLI エントリポイント
+- `src/main.rs`: CLI エントリポイント（`--config <PATH>` 対応）
 
 ## ビルド・試験
 
 ```bash
-cargo test --offline --features mla-tmpfs-core
+cargo clippy --offline --features mla-tmpfs-core --lib --bins -- -D warnings
+cargo test --offline --features mla-tmpfs-core -- --nocapture
 cargo build --release --offline --features mla-tmpfs-core
 ```
 
-## 起動・運用
+## JSON 設定ファイルと起動・運用
+
+標準設定ファイル: [`config/cosm-relay.json`](config/cosm-relay.json)
 
 ```bash
-./target/release/cosm-relay serve --listen 127.0.0.1:18400 --allow-cidr 192.168.0.0/16
+# 標準設定ファイルで起動（0.0.0.0:18100, profile=lan）
+./target/release/cosm-relay serve
+
+# 任意の JSON 設定ファイルを指定して起動
+./target/release/cosm-relay serve --config /path/to/my-relay.json
+
+# 一時的な CLI 上書き（再コンパイル不要）
+./target/release/cosm-relay serve --config config/cosm-relay.json --listen 0.0.0.0:18101
 ```
 
-- 停止時は処理中以外の本文を保持しないため安全に停止可能。
-- CLEAR 停止時や記録キュー満杯時も通信を継続し、`CheckpointNotice` で欠落を通知する。
-- 再接続時は `reconcile` で双方の進行位置を照合し、再送・再開の判断は通信主体へ委ねる。
+### 設定項目一覧
+
+| キー | 既定値 | 説明 |
+|---|---|---|
+| `profile` | `"lan"` | 接続プロファイル（`"lan"` のみ実装済み。異常時は自動降格せず終了コード 2） |
+| `listen_addr` | `"0.0.0.0"` | 待受 IP アドレス（ループバック限定は既定にしない） |
+| `listen_port` | `18100` | 待受ポート（競合時は別ポートへ自動変更せず終了コード 1） |
+| `mcp.url` | `"http://0.0.0.0:18100"` | MCP 接続 URL |
+| `mcp.endpoint` | `"/mcp"` | MCP エンドポイント（先頭 `/` 必須） |
+| `mla.url` | `"http://0.0.0.0:18000"` | MLA 接続 URL |
+| `mla.root` | `"/dev/shm/cosm-relay-mla"` | MLA tmpfs 作業領域パス（未設定は `null`） |
+| `mla.capacity_bytes` | `67108864` | MLA tmpfs 上限容量（bytes） |
+| `clear.socket` | `null` | CLEAR UDS ソケットパス（3項目すべて指定かすべて `null`） |
+| `clear.service_uid` | `null` | CLEAR サービス資格 UID |
+| `clear.credential_file` | `null` | CLEAR サービス資格ファイルパス（**平文資格情報の JSON 直書き禁止**） |
+| `clear.kind` | `"mcp"` | CLEAR 記録種別 |
+| `clear.namespace` | `"relay-cp"` | CLEAR 記録名前空間 |
+| `clear.queue_capacity` | `1024` | 非同期進行記録キュー上限 |
+| `allow_cidrs` | LAN/Private CIDR 一覧 | 許可する LAN CIDR 範囲 |
+| `static_routes` | `{}` | 管理者設定の固定配送経路（`{"peer": "192.168.1.10:18100"}`） |
+| `limits.max_conns` | `256` | 最大同時接続数 |
+| `limits.max_in_flight_bytes` | `67108864` | 配送中データ上限（bytes） |
+| `forward_timeout_ms` | `5000` | 転送先タイムアウト（ms） |
+
+### 設定変更方法
+
+URL・IP アドレス・ポート・許可範囲・固定経路・資源上限・タイムアウトは `config/cosm-relay.json`（または `--config` 指定ファイル）を編集して再起動するだけで反映されます。**ソースコード変更や再コンパイルは不要**です。
+
+- 不正 JSON、未知フィールド（平文資格情報キー混入等）、不正 CIDR/アドレス、部分的な CLEAR 設定は明示エラー（`exit 2`）で拒否します。
+- ポート競合時に別ポートへ自動変更しません（`exit 1`）。
+- 設定異常時にループバック（`127.0.0.1`）へ自動降格しません。
+- 停止時は処理中以外の本文を保持しないため安全に停止可能です。
+- CLEAR 停止時や記録キュー満杯時も通信を継続し、`checkpoint` 統計と通知で確認できます。
 
 ## 設計正本
 
-- [`docs/COSM-Relay_基本設計書_Rev3.md`](docs/COSM-Relay_基本設計書_Rev3.md)
-- [`docs/COSM-RELAY-IMPLEMENT-001_CLEANUP_AND_CONTRACTS.md`](docs/COSM-RELAY-IMPLEMENT-001_CLEANUP_AND_CONTRACTS.md)
-- [`docs/COSM-RELAY-IMPLEMENT-001_REPORT.md`](docs/COSM-RELAY-IMPLEMENT-001_REPORT.md)
+- [`docs/COSM-Relay_基本設計書_Rev3.1.md`](docs/COSM-Relay_基本設計書_Rev3.1.md)
+- [`docs/COSM-Relay_詳細設計書_Rev3.1.md`](docs/COSM-Relay_詳細設計書_Rev3.1.md)
+- [`docs/COSM-RELAY-IMPLEMENT-003_REPORT.md`](docs/COSM-RELAY-IMPLEMENT-003_REPORT.md)

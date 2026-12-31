@@ -4,6 +4,7 @@
 //! no custom persistent DB, no forced full-body logging.
 
 pub mod checkpoint;
+pub mod config;
 pub mod core;
 pub mod gate;
 pub mod presence;

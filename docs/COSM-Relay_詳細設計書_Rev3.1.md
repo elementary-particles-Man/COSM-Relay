@@ -111,3 +111,23 @@ Mockは単体回帰に限り、実接続成立の証明にしない。WAN・Wind
 P0契約照合→新規配送核・門番・presence→実接続→MLA→CLEAR→複数主体・障害・負荷→Linux配備。承認後CODEXが一気通貫で実装し、通常判断ごとに停止しない。旧資産の選別根拠、試験、失敗学を保存しCommit/Push/Remote照合、MLA登録・Verifyを行う。ADMINは固定コミットの独立コード監査を実施する。CSE-Guard及びCLEARの開発工程に干渉しない。
 
 参照: 基本設計Rev.3.1全文（今回読了）、統括04レビュー及び今回のLAN/WAN・呼称指示。Lang最新固定コミット全文、MLA契約原本、CLEAR007全コードは今回未再取得。外部APIの厳密な型・wireはP0照合事項であり本書では捏造しない。内部モジュール名、状態名、呼称フォールバック、LAN待受の安全な既定、記録集約候補はADMIN提案。実装・試験・MLA本書登録は未実施。
+
+
+---
+
+## 追補（COSM-RELAY-IMPLEMENT-003 統合追補: JSON設定仕様・運用制約）
+
+- 標準同梱ファイル: `config/cosm-relay.json`
+- 実装モジュール: `src/config.rs` (`RelayConfig`, `#[serde(deny_unknown_fields)]`)
+- CLI指定: `cosm-relay serve [--config <PATH>]`（未指定時は `config/cosm-relay.json` が存在すれば読込、なければ `0.0.0.0:18100` / `profile=lan` の既定値を使用）
+- 主な検証規則（違反時は `exit 2`、自動降格なし）:
+  - `profile == "lan"` 必須
+  - `listen_addr` は有効な `IpAddr`、`listen_port > 0`
+  - `mcp.url` 非空、`mcp.endpoint` は `/` 開始
+  - `mla.url` 非空、`mla.root` 指定時は `mla.capacity_bytes > 0`
+  - `allow_cidrs` 非空かつ全要素が有効な `IpCidr`
+  - `static_routes` の全値が有効な `SocketAddr`
+  - `limits.max_conns > 0`, `limits.max_in_flight_bytes > 0`, `forward_timeout_ms > 0`
+  - `clear.socket` / `clear.service_uid` / `clear.credential_file` は3項目すべて指定またはすべて `null`
+  - 未知フィールド（誤って記入された平文資格情報キー等）は `deny_unknown_fields` により拒否
+- ポート競合時は `TcpListener::bind` エラーを明示出力し `exit 1`（別ポートへの自動切替なし）。

@@ -65,3 +65,33 @@
 - **公式 MCP stdio/SSE トランスポートとの完全統合**: 既存 JSON-RPC/TCP アダプタと `cosm-langp` フレーム検証による実 TCP 配送は成立済み。外部公式 MCP クライアントとの直接接続は別途契約確認・接続層整備として区別して記載する。
 - **MLA 登録**: 本セッション環境に MLA 登録ツールが接続されていないため、ADMIN 側登録用の原本パス・SHA-256 を最終報告に提示する。
 - **未追跡のユーザー管理ファイル**: `AGENTS.md`, `SKILLS.md`, `scratch/*` は無改変・未コミットで保全。
+
+
+---
+
+## 4. 統合追補（LAN共有最優先・JSON設定ファイル集約）
+
+- **標準ネットワーク既定値**:
+  - 待受アドレス: `0.0.0.0`（ループバック限定を既定値としない）
+  - MCP 標準ポート: `18100` (`http://0.0.0.0:18100/mcp`)
+  - MLA 標準ポート: `18000` (`http://0.0.0.0:18000`)
+  - 標準プロファイル: `lan`
+- **追加・更新ファイル**:
+  - `config/cosm-relay.json`: 同梱の標準 JSON 設定ファイル
+  - `src/config.rs`: `RelayConfig` 読込・厳格検証（`#[serde(deny_unknown_fields)]`、平文資格情報キー拒否、不正設定 `exit 2`、自動降格なし）
+  - `src/lib.rs`, `src/main.rs`: `--config <PATH>` 対応、CLI 個別上書き対応、ポート競合時 `exit 1`（別ポート自動変更なし）
+  - `README.md`, `docs/COSM-Relay_基本設計書_Rev3.1.md`, `docs/COSM-Relay_詳細設計書_Rev3.1.md`: 方針・設定項目・変更手順を統一反映
+- **追補ビルド・検証**:
+  - `cargo clippy --offline --features mla-tmpfs-core --lib --bins -- -D warnings`: **PASS** (`cosm-relay` 警告ゼロ)
+  - `cargo test --offline --features mla-tmpfs-core`: **PASS** (5/5)
+  - `cargo build --release --offline --features mla-tmpfs-core`: **PASS**
+  - 実 Release バイナリ検証（再コンパイルなし）:
+    - `PASS[default-lan-bind]`: 同梱 `config/cosm-relay.json` で `0.0.0.0:18100` 待受、`192.168.234.7:18100` 到達・`relay/status` 応答確認 (`mla.is_tmpfs=true`)
+    - `PASS[port-conflict]`: ポート競合時に `exit=1` 明示エラー（別ポート自動変更なし）
+    - `PASS[json-hot-config+lan-deliver]`: JSON 編集のみで `listen_port` / `mcp.url` / `static_routes` 変更 → `192.168.234.7:54161 -> 192.168.234.7:40177` byte 完全一致配送
+    - `PASS[reject-plaintext-secret]`: `clear.secret` 混入 JSON を `exit=2` で拒否
+    - `PASS[reject-bad-profile]`: `"profile": "wan"` を `exit=2` で拒否（`lan` 自動降格なし）
+    - `PASS[reject-partial-clear]`: CLEAR 設定の片欠けを `exit=2` で拒否
+- **実環境制約の明示**:
+  - 非ループバック LAN IP (`192.168.234.7`) 経由の待受・配送は確認済み。**物理的に別の第2 LAN端末**からの接続確認は本セッションが単一ホスト環境のため未実施。
+  - MLA / CLEAR 本体の既存設定は無改変。

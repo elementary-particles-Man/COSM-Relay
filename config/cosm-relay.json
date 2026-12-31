@@ -1,0 +1,37 @@
+{
+  "profile": "lan",
+  "listen_addr": "0.0.0.0",
+  "listen_port": 18100,
+  "mcp": {
+    "url": "http://0.0.0.0:18100",
+    "endpoint": "/mcp"
+  },
+  "mla": {
+    "url": "http://0.0.0.0:18000",
+    "root": "/dev/shm/cosm-relay-mla",
+    "capacity_bytes": 67108864
+  },
+  "clear": {
+    "socket": null,
+    "service_uid": null,
+    "credential_file": null,
+    "kind": "mcp",
+    "namespace": "relay-cp",
+    "queue_capacity": 1024
+  },
+  "allow_cidrs": [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10"
+  ],
+  "static_routes": {},
+  "limits": {
+    "max_conns": 256,
+    "max_in_flight_bytes": 67108864
+  },
+  "forward_timeout_ms": 5000
+}

@@ -1,14 +1,14 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cosm_relay::checkpoint::{ClearCheckpointClient, ClearCheckpointConfig, ClearCheckpointWorker};
-use cosm_relay::gate::{IpCidr, LanGate};
+use cosm_relay::config::{RelayConfig, DEFAULT_CONFIG_PATH};
+use cosm_relay::gate::LanGate;
 use cosm_relay::staging::MlaStaging;
-use cosm_relay::transport::{run_product_server, ProductServerConfig, DEFAULT_MAX_CONNS};
+use cosm_relay::transport::{run_product_server, ProductServerConfig};
 
 fn arg_value(args: &[String], key: &str) -> Option<String> {
     args.iter()
@@ -32,109 +32,179 @@ fn arg_values(args: &[String], key: &str) -> Vec<String> {
     out
 }
 
+fn has_flag(args: &[String], key: &str) -> bool {
+    args.iter().any(|a| a == key)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "version" {
-        println!("cosm-relay 0.2.0 (Rev.3.1 LAN profile)");
+        println!("cosm-relay 0.2.0 (Rev.3.1 LAN-first profile)");
         println!(
-            "Usage: cosm-relay serve --listen <IP:PORT> [--profile lan] [--allow-cidr <CIDR>] [--route <NAME=IP:PORT> ...] [--mla-root <PATH>] [--mla-capacity <BYTES>] [--clear-socket <PATH> --clear-svc-uid <UID> --clear-svc-cred-file <FILE>] [--max-conns <N>] [--max-in-flight-bytes <BYTES>]"
+            "Usage: cosm-relay serve [--config <PATH>] [--listen <IP:PORT>] [--profile lan] [--allow-cidr <CIDR>] [--route <NAME=IP:PORT> ...] [--mla-root <PATH>] [--mla-capacity <BYTES>] [--clear-socket <PATH> --clear-svc-uid <UID> --clear-svc-cred-file <FILE>] [--max-conns <N>] [--max-in-flight-bytes <BYTES>] [--forward-timeout-ms <MS>]"
         );
+        println!("Defaults: config={} listen=0.0.0.0:18100 mla_url=http://0.0.0.0:18000 profile=lan", DEFAULT_CONFIG_PATH);
         return;
     }
 
     match args[0].as_str() {
         "serve" => {
-            let profile = arg_value(&args, "--profile").unwrap_or_else(|| "lan".into());
-            if profile != "lan" {
-                eprintln!(
-                    "profile '{}' is not implemented (no automatic downgrade to lan)",
-                    profile
-                );
+            let mut cfg = if let Some(cfg_path) = arg_value(&args, "--config") {
+                RelayConfig::load_from_path(Path::new(&cfg_path)).unwrap_or_else(|e| {
+                    eprintln!("config error (no automatic fallback): {}", e);
+                    std::process::exit(2);
+                })
+            } else if has_flag(&args, "--config") {
+                eprintln!("config error: --config requires a file path");
                 std::process::exit(2);
-            }
-            let listen_s = arg_value(&args, "--listen").unwrap_or_else(|| "127.0.0.1:18400".into());
-            let listen_addr: SocketAddr = listen_s.parse().unwrap_or_else(|e| {
-                eprintln!("invalid --listen address: {}", e);
-                std::process::exit(2);
-            });
-            let gate = if let Some(cidr_s) = arg_value(&args, "--allow-cidr") {
-                match IpCidr::parse(&cidr_s) {
-                    Ok(c) => Arc::new(LanGate::with_allowed_cidrs(vec![c])),
-                    Err(e) => {
-                        eprintln!("invalid --allow-cidr: {}", e);
-                        std::process::exit(2);
-                    }
-                }
+            } else if Path::new(DEFAULT_CONFIG_PATH).exists() {
+                RelayConfig::load_from_path(Path::new(DEFAULT_CONFIG_PATH)).unwrap_or_else(|e| {
+                    eprintln!("default config error (no automatic fallback): {}", e);
+                    std::process::exit(2);
+                })
             } else {
-                Arc::new(LanGate::default_lan())
+                RelayConfig::default_lan()
             };
 
-            let mut routes: BTreeMap<String, SocketAddr> = BTreeMap::new();
+            if let Some(profile) = arg_value(&args, "--profile") {
+                cfg.profile = profile;
+            }
+            if let Some(listen_s) = arg_value(&args, "--listen") {
+                let addr: SocketAddr = listen_s.parse().unwrap_or_else(|e| {
+                    eprintln!("invalid --listen address '{}': {}", listen_s, e);
+                    std::process::exit(2);
+                });
+                cfg.listen_addr = addr.ip().to_string();
+                cfg.listen_port = addr.port();
+            }
+            if let Some(cidr_s) = arg_value(&args, "--allow-cidr") {
+                cfg.allow_cidrs = vec![cidr_s];
+            }
             for r in arg_values(&args, "--route") {
                 if let Some((name, addr_s)) = r.split_once('=') {
-                    let addr: SocketAddr = addr_s.parse().unwrap_or_else(|e| {
+                    let _: SocketAddr = addr_s.parse().unwrap_or_else(|e| {
                         eprintln!("invalid --route address '{}': {}", r, e);
                         std::process::exit(2);
                     });
-                    routes.insert(name.to_string(), addr);
+                    cfg.static_routes.insert(name.to_string(), addr_s.to_string());
                 } else {
                     eprintln!("invalid --route format (expected NAME=IP:PORT): {}", r);
                     std::process::exit(2);
                 }
             }
+            if let Some(v) = arg_value(&args, "--max-conns") {
+                cfg.limits.max_conns = v.parse().unwrap_or_else(|e| {
+                    eprintln!("invalid --max-conns '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
+            if let Some(v) = arg_value(&args, "--max-in-flight-bytes") {
+                cfg.limits.max_in_flight_bytes = v.parse().unwrap_or_else(|e| {
+                    eprintln!("invalid --max-in-flight-bytes '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
+            if let Some(v) = arg_value(&args, "--forward-timeout-ms") {
+                cfg.forward_timeout_ms = v.parse().unwrap_or_else(|e| {
+                    eprintln!("invalid --forward-timeout-ms '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
+            if let Some(root) = arg_value(&args, "--mla-root") {
+                cfg.mla.root = Some(root);
+            }
+            if let Some(cap_s) = arg_value(&args, "--mla-capacity") {
+                cfg.mla.capacity_bytes = cap_s.parse().unwrap_or_else(|e| {
+                    eprintln!("invalid --mla-capacity '{}': {}", cap_s, e);
+                    std::process::exit(2);
+                });
+            }
+            if let Some(sock) = arg_value(&args, "--clear-socket") {
+                cfg.clear.socket = Some(sock);
+            }
+            if let Some(uid) = arg_value(&args, "--clear-svc-uid") {
+                cfg.clear.service_uid = Some(uid);
+            }
+            if let Some(cred) = arg_value(&args, "--clear-svc-cred-file") {
+                cfg.clear.credential_file = Some(cred);
+            }
 
-            let max_conns = arg_value(&args, "--max-conns")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(DEFAULT_MAX_CONNS);
-            let max_in_flight_bytes = arg_value(&args, "--max-in-flight-bytes")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(64 * 1024 * 1024);
+            // Final validation after any CLI overrides (never downgrades to loopback or lan).
+            if let Err(e) = cfg.validate() {
+                eprintln!("config validation error (no automatic fallback): {}", e);
+                std::process::exit(2);
+            }
 
-            // R01: Wire real CLEAR background checkpoint worker if configured.
+            let listen_addr = cfg.listen_socket_addr().unwrap_or_else(|e| {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            });
+            let cidrs = cfg.parsed_allow_cidrs().unwrap_or_else(|e| {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            });
+            let gate = Arc::new(LanGate::with_allowed_cidrs(cidrs));
+            let routes = cfg.parsed_static_routes().unwrap_or_else(|e| {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            });
+
+            eprintln!(
+                "cosm-relay starting: profile={} listen={} mcp_url={}{} mla_url={} clear_configured={}",
+                cfg.profile,
+                listen_addr,
+                cfg.mcp.url,
+                cfg.mcp.endpoint,
+                cfg.mla.url,
+                cfg.clear.socket.is_some()
+            );
+
+            // Wire real CLEAR background checkpoint worker if configured.
             #[cfg(unix)]
             let checkpoint_worker = if let (Some(sock), Some(uid), Some(cred_file)) = (
-                arg_value(&args, "--clear-socket"),
-                arg_value(&args, "--clear-svc-uid"),
-                arg_value(&args, "--clear-svc-cred-file"),
+                cfg.clear.socket.clone(),
+                cfg.clear.service_uid.clone(),
+                cfg.clear.credential_file.clone(),
             ) {
-                let cfg = ClearCheckpointConfig::from_credential_file(
+                let clear_cfg = ClearCheckpointConfig::from_credential_file(
                     PathBuf::from(sock),
                     uid,
                     &PathBuf::from(cred_file),
-                    "mcp",
-                    "relay-cp",
-                    1024,
+                    &cfg.clear.kind,
+                    &cfg.clear.namespace,
+                    cfg.clear.queue_capacity,
                 )
                 .unwrap_or_else(|e| {
                     eprintln!("failed to load CLEAR service credential file: {}", e);
                     std::process::exit(2);
                 });
                 Some(Arc::new(ClearCheckpointWorker::start(
-                    ClearCheckpointClient::new(cfg),
+                    ClearCheckpointClient::new(clear_cfg),
                 )))
             } else {
                 None
             };
 
-            let cfg = ProductServerConfig {
+            let srv_cfg = ProductServerConfig {
                 bind_addr: listen_addr,
                 gate,
                 routes,
-                max_conns,
-                max_in_flight_bytes,
-                forward_timeout: Duration::from_secs(3),
+                max_conns: cfg.limits.max_conns,
+                max_in_flight_bytes: cfg.limits.max_in_flight_bytes,
+                forward_timeout: Duration::from_millis(cfg.forward_timeout_ms),
             };
 
-            // R01: Wire real MLA LangTmpfs when compiled with `mla-tmpfs-core` and `--mla-root` given.
             #[cfg(feature = "mla-tmpfs-core")]
             {
-                let staging = arg_value(&args, "--mla-root").map(|root| {
-                    let cap = arg_value(&args, "--mla-capacity")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(67_108_864u64);
+                let staging = cfg.mla.root.clone().map(|root| {
+                    let root_path = PathBuf::from(&root);
+                    if let Err(e) = std::fs::create_dir_all(&root_path) {
+                        eprintln!("failed to create MLA tmpfs root '{}': {}", root, e);
+                        std::process::exit(1);
+                    }
                     let mla = memlib2ai_core::lang_tmpfs::LangTmpfs::new(
-                        PathBuf::from(root),
-                        cap,
+                        root_path,
+                        cfg.mla.capacity_bytes,
                         "cosm-relay",
                     )
                     .unwrap_or_else(|e| {
@@ -143,8 +213,8 @@ fn main() {
                     });
                     Arc::new(MlaStaging::new(mla, "cosm-relay"))
                 });
-                if let Err(e) = run_product_server(cfg, staging, checkpoint_worker) {
-                    eprintln!("server error: {}", e);
+                if let Err(e) = run_product_server(srv_cfg, staging, checkpoint_worker) {
+                    eprintln!("server error (no automatic port fallback): {}", e);
                     std::process::exit(1);
                 }
             }
@@ -152,16 +222,37 @@ fn main() {
             {
                 struct NoMla;
                 impl cosm_relay::staging::LangTmpfsPort for NoMla {
-                    fn allocate(&self, _id: &str, _size: u64, _owner: &str) -> Result<(), cosm_relay::staging::StagingError> {
+                    fn allocate(
+                        &self,
+                        _id: &str,
+                        _size: u64,
+                        _owner: &str,
+                    ) -> Result<(), cosm_relay::staging::StagingError> {
                         Err(cosm_relay::staging::StagingError::NotTmpfs)
                     }
-                    fn write(&self, _id: &str, _offset: u64, _data: &[u8], _owner: &str) -> Result<(), cosm_relay::staging::StagingError> {
+                    fn write(
+                        &self,
+                        _id: &str,
+                        _offset: u64,
+                        _data: &[u8],
+                        _owner: &str,
+                    ) -> Result<(), cosm_relay::staging::StagingError> {
                         Err(cosm_relay::staging::StagingError::NotTmpfs)
                     }
-                    fn read(&self, _id: &str, _offset: u64, _len: u64, _owner: &str) -> Result<Vec<u8>, cosm_relay::staging::StagingError> {
+                    fn read(
+                        &self,
+                        _id: &str,
+                        _offset: u64,
+                        _len: u64,
+                        _owner: &str,
+                    ) -> Result<Vec<u8>, cosm_relay::staging::StagingError> {
                         Err(cosm_relay::staging::StagingError::NotTmpfs)
                     }
-                    fn free(&self, _id: &str, _owner: &str) -> Result<(), cosm_relay::staging::StagingError> {
+                    fn free(
+                        &self,
+                        _id: &str,
+                        _owner: &str,
+                    ) -> Result<(), cosm_relay::staging::StagingError> {
                         Ok(())
                     }
                     fn status(&self) -> cosm_relay::staging::StagingStatus {
@@ -175,8 +266,8 @@ fn main() {
                     }
                 }
                 let staging: Option<Arc<MlaStaging<NoMla>>> = None;
-                if let Err(e) = run_product_server(cfg, staging, checkpoint_worker) {
-                    eprintln!("server error: {}", e);
+                if let Err(e) = run_product_server(srv_cfg, staging, checkpoint_worker) {
+                    eprintln!("server error (no automatic port fallback): {}", e);
                     std::process::exit(1);
                 }
             }
