@@ -10,5 +10,6 @@ pub mod gate;
 pub mod mcp_http;
 pub mod presence;
 pub mod runtime;
+pub mod service_directory;
 pub mod staging;
 pub mod transport;

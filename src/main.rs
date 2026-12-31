@@ -7,6 +7,7 @@ use std::time::Duration;
 use cosm_relay::checkpoint::{ClearCheckpointClient, ClearCheckpointConfig, ClearCheckpointWorker};
 use cosm_relay::config::{RelayConfig, DEFAULT_CONFIG_PATH};
 use cosm_relay::gate::LanGate;
+use cosm_relay::service_directory::ServiceDirectory;
 use cosm_relay::staging::MlaStaging;
 use cosm_relay::transport::{run_product_server, ProductServerConfig};
 
@@ -149,12 +150,20 @@ fn main() {
                 std::process::exit(2);
             });
 
+            let service_directory = Arc::new(
+                ServiceDirectory::from_config(&cfg.service_directory).unwrap_or_else(|e| {
+                    eprintln!("service_directory config error: {}", e);
+                    std::process::exit(2);
+                }),
+            );
+
             eprintln!(
-                "cosm-relay starting: profile={} listen={} mcp_endpoint={} mcp_session_idle_timeout_secs={} mla_root={:?} clear_configured={} [info-only: mcp_url={}{} mla_url={}]",
+                "cosm-relay starting: profile={} listen={} mcp_endpoint={} mcp_session_idle_timeout_secs={} service_directory_enabled={} mla_root={:?} clear_configured={} [info-only: mcp_url={}{} mla_url={}]",
                 cfg.profile,
                 listen_addr,
                 cfg.mcp.endpoint,
                 cfg.mcp.session_idle_timeout_secs,
+                service_directory.is_enabled(),
                 cfg.mla.root,
                 cfg.clear.socket.is_some(),
                 cfg.mcp.url,
@@ -198,6 +207,7 @@ fn main() {
                 mcp_endpoint: cfg.mcp.endpoint.clone(),
                 mcp_public_url: format!("{}{}", cfg.mcp.url, cfg.mcp.endpoint),
                 mcp_session_idle_timeout: Duration::from_secs(cfg.mcp.session_idle_timeout_secs),
+                service_directory,
             };
 
             #[cfg(feature = "mla-tmpfs-core")]

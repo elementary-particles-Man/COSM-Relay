@@ -23,6 +23,7 @@ LAN 内の他端末・他 AI・他プロセスからの接続・配送を通常�
 - `src/staging.rs`: MLA `LangTmpfsContract` 接続（処理中トランザクションのみ保持、配送後即解放）
 - `src/checkpoint.rs`: `COSM-CLEAR` (`89ee1e9`) Linux UDS 最小進行記録（ロック分離、本文・資格・呼称の強制永続化なし、有界キュー、サービス資格認証＋`<REDACTED>`）
 - `src/mcp_http.rs`: Streamable HTTP MCP サーバ（MCP `2025-03-26`, `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `DELETE`、JSON の `mcp.endpoint` で厳密ルーティング）
+- `src/service_directory.rs`: 揮発性・有界サービス所在台帳（BRG-ECO-RELAY-REQ-001、`relay_service_register` / `update` / `resolve` / `list` / `changes`）
 - `src/transport.rs`: 共通ディスパッチャ (`dispatch_relay_method`) による Streamable HTTP MCP・TCP JSON-RPC 2.0 の一本化（同一ポート `0.0.0.0:18100` 自動判別）
 - `src/runtime.rs`: 統合ランタイム・再接続認識照合支援（自動再送・巻き戻しなし）
 - `src/main.rs`: CLI エントリポイント（`--config <PATH>` 対応）

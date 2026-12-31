@@ -131,3 +131,29 @@ P0契約照合→新規配送核・門番・presence→実接続→MLA→CLEAR�
   - `clear.socket` / `clear.service_uid` / `clear.credential_file` は3項目すべて指定またはすべて `null`
   - 未知フィールド（誤って記入された平文資格情報キー等）は `deny_unknown_fields` により拒否
 - ポート競合時は `TcpListener::bind` エラーを明示出力し `exit 1`（別ポートへの自動切替なし）。
+
+
+---
+
+## 追補（COSM-RELAY-IMPLEMENT-005: サービス所在台帳API契約・JSON設定仕様）
+
+- **モジュール**: `src/service_directory.rs`（`ServiceDirectory`）
+- **管理キー**: `(service_id, scope)`（`scope` は `"lan_direct"` または `"public_https"`。同一サービスの LAN 直接 URL と公開 HTTPS URL を分離管理し、状態・世代を混同しない）
+- **MCP 公開ツール（既存 `/mcp` へ追加、既存6ツールは維持）**:
+  - `relay_service_register`: 新規登録（`service_id`, `url`, `transport?`, `scope?`, `principal`, `credential`, `boot_generation?`, `source_generation`, `ttl_secs?`, `fingerprint?`, `instance_label?`）
+  - `relay_service_update`: 既存所在更新（未登録時は `service_not_registered`）
+  - `relay_service_resolve`: 論理名照会（資格不要、`Unregistered` / `Registered` / `Expired` / `Revoked` と `reachability: "unverified"` を区別）
+  - `relay_service_list`: 全登録一覧取得（資格不要）
+  - `relay_service_changes`: `since_generation` 以降の有界変更差分取得（資格不要）
+- **世代・起動世代・冪等契約**:
+  - `(boot_generation, source_generation)` の辞書式比較。
+  - 既存より小さい → `stale_generation` で拒否（旧世代・旧起動世代の遅延到着による巻戻し防止）。
+  - 同一かつ内容完全一致 → 冪等受理（`idempotent: true`）。
+  - 同一かつ内容不一致 → `generation_conflict` で拒否。
+  - 起動世代切替権限は JSON 設定で許可された `principal` + 別ファイル資格の定時間照合が必須。
+- **URL 検証**:
+  - `http` / `https` のみ許可（`public_https` は `https://` 必須、`lan_direct` は明示 LAN 用接続）。
+  - ユーザー情報埋め込み（`@`）および秘密値クエリ（`token`, `bearer`, `secret`, `password`, `api_key`, `key`, `auth`, `credential` 等）を拒否。
+- **資格情報保護**:
+  - 資格情報は JSON 内の `service_directory.services.<id>.credential_files.<principal>` で別ファイルパスのみ指定。
+  - JSON 本体、レスポンス、ログ、`Debug` 出力に平文を残さない。

@@ -88,6 +88,63 @@ pub struct LimitsConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ServiceRuleConfig {
+    pub allowed_scopes: Vec<String>,
+    /// Map of `principal -> credential_file_path` (no plaintext secrets in JSON).
+    pub credential_files: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceDirectoryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_dir_max_services")]
+    pub max_services: usize,
+    #[serde(default = "default_dir_ttl_secs")]
+    pub default_ttl_secs: u64,
+    #[serde(default = "default_dir_max_ttl_secs")]
+    pub max_ttl_secs: u64,
+    #[serde(default = "default_dir_max_changes")]
+    pub max_changes: usize,
+    #[serde(default = "default_dir_allowed_schemes")]
+    pub allowed_schemes: Vec<String>,
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceRuleConfig>,
+}
+
+fn default_dir_max_services() -> usize {
+    64
+}
+fn default_dir_ttl_secs() -> u64 {
+    300
+}
+fn default_dir_max_ttl_secs() -> u64 {
+    86_400
+}
+fn default_dir_max_changes() -> usize {
+    256
+}
+fn default_dir_allowed_schemes() -> Vec<String> {
+    vec!["https".into(), "http".into()]
+}
+
+impl Default for ServiceDirectoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_services: default_dir_max_services(),
+            default_ttl_secs: default_dir_ttl_secs(),
+            max_ttl_secs: default_dir_max_ttl_secs(),
+            max_changes: default_dir_max_changes(),
+            allowed_schemes: default_dir_allowed_schemes(),
+            services: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelayConfig {
     pub profile: String,
     pub listen_addr: String,
@@ -100,6 +157,8 @@ pub struct RelayConfig {
     pub static_routes: BTreeMap<String, String>,
     pub limits: LimitsConfig,
     pub forward_timeout_ms: u64,
+    #[serde(default)]
+    pub service_directory: ServiceDirectoryConfig,
 }
 
 impl RelayConfig {
@@ -141,6 +200,7 @@ impl RelayConfig {
                 max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
             },
             forward_timeout_ms: DEFAULT_FORWARD_TIMEOUT_MS,
+            service_directory: ServiceDirectoryConfig::default(),
         }
     }
 
@@ -218,6 +278,45 @@ impl RelayConfig {
         }
         if self.clear.queue_capacity == 0 {
             return Err("invalid clear.queue_capacity: must be > 0".into());
+        }
+        if self.service_directory.max_services == 0 {
+            return Err("invalid service_directory.max_services: must be > 0".into());
+        }
+        if self.service_directory.default_ttl_secs == 0
+            || self.service_directory.max_ttl_secs == 0
+            || self.service_directory.default_ttl_secs > self.service_directory.max_ttl_secs
+        {
+            return Err("invalid service_directory TTL bounds".into());
+        }
+        if self.service_directory.allowed_schemes.is_empty() {
+            return Err("invalid service_directory.allowed_schemes: must be non-empty".into());
+        }
+        for (svc_id, rule) in &self.service_directory.services {
+            if svc_id.trim().is_empty() {
+                return Err("invalid service_directory.services key: must be non-empty".into());
+            }
+            if rule.allowed_scopes.is_empty() {
+                return Err(format!(
+                    "invalid service_directory.services['{}'].allowed_scopes: must be non-empty",
+                    svc_id
+                ));
+            }
+            for sc in &rule.allowed_scopes {
+                if sc != "lan_direct" && sc != "public_https" {
+                    return Err(format!(
+                        "invalid scope '{}' in service_directory.services['{}']",
+                        sc, svc_id
+                    ));
+                }
+            }
+            for (principal, path_s) in &rule.credential_files {
+                if principal.trim().is_empty() || path_s.trim().is_empty() {
+                    return Err(format!(
+                        "invalid credential_files entry in service_directory.services['{}']",
+                        svc_id
+                    ));
+                }
+            }
         }
         Ok(())
     }

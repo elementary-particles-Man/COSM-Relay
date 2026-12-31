@@ -23,6 +23,7 @@ use crate::gate::{LanGate, SubjectIdentity};
 use crate::mcp_http::{handle_mcp_http_connection, is_http_prefix};
 use crate::presence::{PresenceNotification, PresenceRegistry};
 use crate::runtime::MAX_TRACKED_CONVS;
+use crate::service_directory::ServiceDirectory;
 use crate::staging::{LangTmpfsPort, MlaStaging};
 
 pub const MAX_LINE_BYTES: usize = 128 * 1024;
@@ -96,6 +97,7 @@ pub struct RelaySharedState<P: LangTmpfsPort + 'static> {
     pub(crate) mcp_public_url: String,
     pub(crate) mcp_session_idle_timeout: Duration,
     pub(crate) mcp_sessions: Mutex<BTreeMap<String, McpSessionEntry>>,
+    pub(crate) service_directory: Arc<ServiceDirectory>,
 }
 
 impl<P: LangTmpfsPort + 'static> RelaySharedState<P> {
@@ -259,6 +261,7 @@ pub struct ProductServerConfig {
     pub mcp_endpoint: String,
     pub mcp_public_url: String,
     pub mcp_session_idle_timeout: Duration,
+    pub service_directory: Arc<ServiceDirectory>,
 }
 
 pub(crate) fn reap_expired_mcp_sessions<P: LangTmpfsPort + 'static>(
@@ -679,6 +682,7 @@ pub fn run_product_server<P: LangTmpfsPort + 'static>(
         mcp_public_url: cfg.mcp_public_url,
         mcp_session_idle_timeout: cfg.mcp_session_idle_timeout,
         mcp_sessions: Mutex::new(BTreeMap::new()),
+        service_directory: cfg.service_directory,
     });
 
     // Background idle-session reaper (skips sessions with in_flight_ops > 0).

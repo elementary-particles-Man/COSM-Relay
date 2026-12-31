@@ -34,5 +34,17 @@
     "max_conns": 256,
     "max_in_flight_bytes": 67108864
   },
-  "forward_timeout_ms": 5000
+  "forward_timeout_ms": 5000,
+  "service_directory": {
+    "enabled": false,
+    "max_services": 64,
+    "default_ttl_secs": 300,
+    "max_ttl_secs": 86400,
+    "max_changes": 256,
+    "allowed_schemes": [
+      "https",
+      "http"
+    ],
+    "services": {}
+  }
 }

@@ -176,19 +176,105 @@ fn mcp_tools_list() -> Value {
                     "type": "object",
                     "properties": {}
                 }
+            },
+            {
+                "name": "relay_service_register",
+                "description": "Register a volatile service location in the bounded Service Directory (requires authorized principal and credential).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "service_id": { "type": "string" },
+                        "url": { "type": "string" },
+                        "transport": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["lan_direct", "public_https"] },
+                        "principal": { "type": "string" },
+                        "credential": { "type": "string" },
+                        "boot_generation": { "type": "integer", "minimum": 1 },
+                        "source_generation": { "type": "integer", "minimum": 1 },
+                        "ttl_secs": { "type": "integer", "minimum": 1 },
+                        "fingerprint": { "type": "string" },
+                        "instance_label": { "type": "string" }
+                    },
+                    "required": ["service_id", "url", "principal", "credential", "source_generation"]
+                }
+            },
+            {
+                "name": "relay_service_update",
+                "description": "Update an existing service location with monotonic (boot_generation, source_generation).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "service_id": { "type": "string" },
+                        "url": { "type": "string" },
+                        "transport": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["lan_direct", "public_https"] },
+                        "principal": { "type": "string" },
+                        "credential": { "type": "string" },
+                        "boot_generation": { "type": "integer", "minimum": 1 },
+                        "source_generation": { "type": "integer", "minimum": 1 },
+                        "ttl_secs": { "type": "integer", "minimum": 1 },
+                        "fingerprint": { "type": "string" },
+                        "instance_label": { "type": "string" }
+                    },
+                    "required": ["service_id", "url", "principal", "credential", "source_generation"]
+                }
+            },
+            {
+                "name": "relay_service_resolve",
+                "description": "Resolve a logical service ID from the volatile Service Directory (Registered != Reachable).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "service_id": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["lan_direct", "public_https"] }
+                    },
+                    "required": ["service_id"]
+                }
+            },
+            {
+                "name": "relay_service_list",
+                "description": "List all service records in the volatile Service Directory.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "relay_service_changes",
+                "description": "Retrieve Service Directory changes strictly after since_generation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "since_generation": { "type": "integer", "minimum": 0 }
+                    }
+                }
             }
         ]
     })
 }
 
-fn tool_name_to_method(name: &str) -> Option<&'static str> {
+enum ToolDispatch {
+    Relay(&'static str),
+    ServiceDirRegister,
+    ServiceDirUpdate,
+    ServiceDirResolve,
+    ServiceDirList,
+    ServiceDirChanges,
+}
+
+fn tool_name_to_dispatch(name: &str) -> Option<ToolDispatch> {
     match name {
-        "relay_register" => Some("relay/register"),
-        "relay_nickname" => Some("relay/nickname"),
-        "relay_poll_notices" => Some("relay/poll_notices"),
-        "relay_deliver" => Some("relay/deliver"),
-        "relay_sync" => Some("relay/sync"),
-        "relay_status" => Some("relay/status"),
+        "relay_register" => Some(ToolDispatch::Relay("relay/register")),
+        "relay_nickname" => Some(ToolDispatch::Relay("relay/nickname")),
+        "relay_poll_notices" => Some(ToolDispatch::Relay("relay/poll_notices")),
+        "relay_deliver" => Some(ToolDispatch::Relay("relay/deliver")),
+        "relay_sync" => Some(ToolDispatch::Relay("relay/sync")),
+        "relay_status" => Some(ToolDispatch::Relay("relay/status")),
+        "relay_service_register" => Some(ToolDispatch::ServiceDirRegister),
+        "relay_service_update" => Some(ToolDispatch::ServiceDirUpdate),
+        "relay_service_resolve" => Some(ToolDispatch::ServiceDirResolve),
+        "relay_service_list" => Some(ToolDispatch::ServiceDirList),
+        "relay_service_changes" => Some(ToolDispatch::ServiceDirChanges),
         _ => None,
     }
 }
@@ -647,7 +733,7 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                 "tools/call" => {
                     let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    let Some(relay_method) = tool_name_to_method(tool_name) else {
+                    let Some(target) = tool_name_to_dispatch(tool_name) else {
                         let err = json!({
                             "jsonrpc": "2.0",
                             "id": id.unwrap_or(Value::Null),
@@ -670,7 +756,20 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                                 return;
                             }
                         };
-                    let inner = dispatch_relay_method(&state, &sid, &subj_slot, relay_method, &args);
+                    let inner = match target {
+                        ToolDispatch::Relay(relay_method) => {
+                            dispatch_relay_method(&state, &sid, &subj_slot, relay_method, &args)
+                        }
+                        ToolDispatch::ServiceDirRegister => {
+                            state.service_directory.register_or_update(&args, false)
+                        }
+                        ToolDispatch::ServiceDirUpdate => {
+                            state.service_directory.register_or_update(&args, true)
+                        }
+                        ToolDispatch::ServiceDirResolve => state.service_directory.resolve(&args),
+                        ToolDispatch::ServiceDirList => state.service_directory.list(),
+                        ToolDispatch::ServiceDirChanges => state.service_directory.changes(&args),
+                    };
                     let is_err = !inner.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                     let text = serde_json::to_string(&inner).unwrap_or_else(|_| "{}".into());
                     let resp = json!({
