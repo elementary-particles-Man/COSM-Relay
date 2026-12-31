@@ -87,8 +87,10 @@ cargo build --release --offline --features mla-tmpfs-core
   3. 他主体の入室・正常退室・異常切断（セッション失効）は `relay_poll_notices` で通知を受け取れます。
   4. TCP 主体・MCP 主体の双方へ `relay_deliver` で LangP フレームを送信できます。
      - TCP 配送成功: `outcome: "Delivered"`, `delivery_stage: "delivered_tcp"`, `received_confirmed: true`
-     - MCP pull 受付: `outcome: "Accepted"`, `delivery_stage: "queued_for_mcp_pull"`, `received_confirmed: false`（本文は MLA tmpfs に一時格納）
-  5. MCP 主体は `relay_recv` で待機中フレームを取得し、受信確認（`received_confirmed: true`）とともに tmpfs 領域を即座に解放します。
+     - MCP pull 受付: `outcome: "Accepted"`, `delivery_stage: "queued_for_mcp_pull"`, `received_confirmed: false`, `delivery_id` 返却（本文は MLA tmpfs に保持）
+  5. MCP 主体は `relay_recv` で待機中フレームを**非破壊取得**（`state: "Fetched"`, `received_confirmed: false`、原文は tmpfs に保持されたまま再取得可能）します。
+  6. 受信主体が **`relay_ack({ "delivery_id": ... })`** を明示呼出して初めて `Delivered` 確定・MLA tmpfs 原文解放となります（冪等・二重解放なし）。状態照合は `relay_tx_status`、明示的失効は `relay_expire` を使用します。
+  7. 一時切断・セッション失効では未コミット原文を解放せず、再接続後に同一主体が `relay_register` で再バインドして照合・取得・確定できます（旧セッションの遅延 ACK は拒否）。
 - **起動**:
   ```bash
   ./target/release/cosm-relay serve --config config/cosm-relay.json

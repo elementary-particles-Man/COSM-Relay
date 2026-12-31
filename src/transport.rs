@@ -30,6 +30,7 @@ pub const MAX_LINE_BYTES: usize = 128 * 1024;
 pub const DEFAULT_MAX_CONNS: usize = 64;
 pub const MAX_TRACKED_ROUTES: usize = 1024;
 pub const MAX_MCP_INBOX_ITEMS: usize = 64;
+pub const MAX_ACKED_TX_HISTORY: usize = 2048;
 pub const DEFAULT_RECV_LIMIT: usize = 10;
 pub const MAX_RECV_LIMIT: usize = 32;
 
@@ -69,6 +70,16 @@ pub struct DeliveryReply {
     pub delivery_stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub received_confirmed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryTxState {
+    Accepted,
+    Fetched,
+    Delivered,
+    Expired,
 }
 
 /// Metadata entry for a LangP frame waiting in MLA tmpfs for an MCP-pull recipient.
@@ -82,6 +93,49 @@ pub(crate) struct McpInboxEntry {
     pub(crate) frame_len: usize,
     pub(crate) seq: u64,
     pub(crate) tx_id: String,
+    pub(crate) state: DeliveryTxState,
+}
+
+/// Metadata-only record of committed (`Delivered`) or explicitly expired (`Expired`) deliveries.
+/// NEVER stores message bodies.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct FinishedTxMeta {
+    pub(crate) delivery_id: String,
+    pub(crate) conv: String,
+    pub(crate) msg: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) frame_len: usize,
+    pub(crate) seq: u64,
+    pub(crate) state: DeliveryTxState,
+    pub(crate) outcome: DeliveryOutcome,
+}
+
+pub(crate) struct FinishedTxLedger {
+    pub(crate) map: BTreeMap<String, FinishedTxMeta>,
+    pub(crate) order: VecDeque<String>,
+}
+
+impl FinishedTxLedger {
+    pub(crate) fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, meta: FinishedTxMeta) {
+        let key = meta.delivery_id.clone();
+        if !self.map.contains_key(&key) {
+            if self.order.len() >= MAX_ACKED_TX_HISTORY {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, meta);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +178,7 @@ pub struct RelaySharedState<P: LangTmpfsPort + 'static> {
     pub(crate) mcp_session_idle_timeout: Duration,
     pub(crate) mcp_sessions: Mutex<BTreeMap<String, McpSessionEntry>>,
     pub(crate) mcp_inboxes: Mutex<BTreeMap<String, McpInboxQueue>>,
+    pub(crate) finished_tx: Mutex<FinishedTxLedger>,
     pub(crate) service_directory: Arc<ServiceDirectory>,
 }
 
@@ -283,28 +338,14 @@ pub(crate) fn release_session_with_reason<P: LangTmpfsPort + 'static>(
     if let Ok(mut rm) = state.routes.lock() {
         rm.retain(|_, entry| entry.owner_session.as_deref() != Some(session_id));
     }
-    // Release any pending MCP pull frames owned by this session from MLA tmpfs.
-    let stale_tx_ids: Vec<String> = if let Ok(mut inboxes) = state.mcp_inboxes.lock() {
-        let keys_to_drop: Vec<String> = inboxes
-            .iter()
-            .filter(|(_, q)| q.owner_session == session_id)
-            .map(|(k, _)| k.clone())
-            .collect();
-        let mut ids = Vec::new();
-        for k in keys_to_drop {
-            if let Some(q) = inboxes.remove(&k) {
-                for item in q.items {
-                    ids.push(item.tx_id);
-                }
+    // Detach session ownership from any MCP-pull inbox WITHOUT releasing uncommitted
+    // MLA tmpfs frames. Session lifetime is decoupled from uncommitted delivery lifetime;
+    // only explicit `relay/ack` or explicit `relay/expire` releases uncommitted bodies.
+    if let Ok(mut inboxes) = state.mcp_inboxes.lock() {
+        for q in inboxes.values_mut() {
+            if q.owner_session == session_id {
+                q.owner_session.clear();
             }
-        }
-        ids
-    } else {
-        Vec::new()
-    };
-    if let Some(ref mla) = state.staging {
-        for tx_id in stale_tx_ids {
-            let _ = mla.release_tx(&tx_id);
         }
     }
     if let Some(subj) = subject_id {
@@ -539,6 +580,11 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
             })
         }
         "relay/recv" => {
+            // Non-destructive fetch (IMPLEMENT-007):
+            // - Does NOT remove items from the queue.
+            // - Does NOT release MLA tmpfs staging bodies.
+            // - Marks fetched items as `Fetched` (NOT `Delivered`).
+            // - Commit happens exclusively on explicit `relay/ack`.
             let subj_opt = subj_slot.lock().ok().and_then(|g| g.clone());
             let Some(subj) = subj_opt else {
                 return serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"subject_not_registered"});
@@ -548,22 +594,26 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                 .and_then(|v| v.as_u64())
                 .map(|v| (v as usize).clamp(1, MAX_RECV_LIMIT))
                 .unwrap_or(DEFAULT_RECV_LIMIT);
-            let popped: Vec<McpInboxEntry> = if let Ok(mut inboxes) = state.mcp_inboxes.lock() {
+            let snapshot: Vec<McpInboxEntry> = if let Ok(mut inboxes) = state.mcp_inboxes.lock() {
                 if let Some(q) = inboxes.get_mut(&subj) {
                     if q.owner_session != session_id {
                         return serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"not_inbox_owner"});
                     }
-                    let n = q.items.len().min(max_items);
-                    q.items.drain(..n).collect()
+                    let mut out = Vec::with_capacity(q.items.len().min(max_items));
+                    for item in q.items.iter_mut().take(max_items) {
+                        item.state = DeliveryTxState::Fetched;
+                        out.push(item.clone());
+                    }
+                    out
                 } else {
                     Vec::new()
                 }
             } else {
                 Vec::new()
             };
-            let mut messages = Vec::with_capacity(popped.len());
-            let mut release_errors = Vec::new();
-            for item in popped {
+            let mut messages = Vec::with_capacity(snapshot.len());
+            let mut errors = Vec::new();
+            for item in snapshot {
                 let frame_res = state
                     .staging
                     .as_ref()
@@ -572,26 +622,23 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                         mla.read_tx(&item.tx_id, item.frame_len as u64)
                             .map_err(|e| format!("{:?}", e))
                     });
-                if let Some(ref mla) = state.staging {
-                    if let Err(e) = mla.release_tx(&item.tx_id) {
-                        release_errors.push(format!("{}:{:?}", item.tx_id, e));
-                    }
-                }
                 match frame_res {
                     Ok(raw) => {
                         messages.push(serde_json::json!({
+                            "delivery_id": item.tx_id,
                             "conv": item.conv,
                             "msg": item.msg,
                             "from": item.from,
                             "to": item.to,
                             "frame_len": raw.len(),
                             "seq": item.seq,
+                            "state": "Fetched",
                             "frame_base64": encode_b64(&raw),
-                            "received_confirmed": true,
+                            "received_confirmed": false,
                         }));
                     }
                     Err(err) => {
-                        release_errors.push(format!("read_error:{}:{}", item.tx_id, err));
+                        errors.push(format!("read_error:{}:{}", item.tx_id, err));
                     }
                 }
             }
@@ -599,8 +646,274 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                 "jsonrpc": "2.0",
                 "ok": true,
                 "messages": messages,
-                "received_confirmed": !messages.is_empty(),
-                "errors": release_errors,
+                "received_confirmed": false,
+                "delivery_stage": "fetched_uncommitted",
+                "errors": errors,
+            })
+        }
+        "relay/ack" => {
+            let subj_opt = subj_slot.lock().ok().and_then(|g| g.clone());
+            let Some(subj) = subj_opt else {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"subject_not_registered"});
+            };
+            let delivery_id = params
+                .get("delivery_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if delivery_id.is_empty() {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"missing_delivery_id"});
+            }
+
+            // 1. Check already finished ledger (idempotency & wrong-recipient prevention).
+            if let Ok(fin) = state.finished_tx.lock() {
+                if let Some(meta) = fin.map.get(delivery_id) {
+                    if meta.to != subj {
+                        return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "ok": false,
+                            "error": "forbidden_not_recipient"
+                        });
+                    }
+                    return match meta.state {
+                        DeliveryTxState::Delivered => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "ok": true,
+                            "idempotent": true,
+                            "delivery_id": meta.delivery_id,
+                            "conv": meta.conv,
+                            "msg": meta.msg,
+                            "seq": meta.seq,
+                            "outcome": DeliveryOutcome::Delivered,
+                            "state": "Delivered",
+                            "received_confirmed": true,
+                            "released": true,
+                        }),
+                        DeliveryTxState::Expired => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "ok": false,
+                            "error": "delivery_expired",
+                            "delivery_id": meta.delivery_id,
+                            "outcome": DeliveryOutcome::NotDelivered,
+                            "state": "Expired",
+                            "received_confirmed": false,
+                            "released": true,
+                        }),
+                        _ => serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"invalid_state"}),
+                    };
+                }
+            }
+
+            // 2. Locate pending delivery in MCP inboxes and verify recipient + active session.
+            let removed_res: Result<McpInboxEntry, &'static str> =
+                if let Ok(mut inboxes) = state.mcp_inboxes.lock() {
+                    let mut owner_match = None;
+                    for (dest_subj, q) in inboxes.iter_mut() {
+                        if let Some(pos) = q.items.iter().position(|it| it.tx_id == delivery_id) {
+                            if dest_subj != &subj {
+                                owner_match = Some(Err("forbidden_not_recipient"));
+                            } else if q.owner_session != session_id {
+                                owner_match = Some(Err("stale_or_detached_session"));
+                            } else {
+                                let item = q.items.remove(pos).unwrap();
+                                owner_match = Some(Ok(item));
+                            }
+                            break;
+                        }
+                    }
+                    owner_match.unwrap_or(Err("delivery_not_found"))
+                } else {
+                    Err("inbox_lock_failed")
+                };
+
+            let item = match removed_res {
+                Ok(it) => it,
+                Err(err) => {
+                    return serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "ok": false,
+                        "error": err,
+                        "delivery_id": delivery_id,
+                    });
+                }
+            };
+
+            // 3. Commit metadata first (no body retained) & release MLA tmpfs exactly once.
+            if let Ok(mut fin) = state.finished_tx.lock() {
+                fin.insert(FinishedTxMeta {
+                    delivery_id: item.tx_id.clone(),
+                    conv: item.conv.clone(),
+                    msg: item.msg.clone(),
+                    from: item.from.clone(),
+                    to: item.to.clone(),
+                    frame_len: item.frame_len,
+                    seq: item.seq,
+                    state: DeliveryTxState::Delivered,
+                    outcome: DeliveryOutcome::Delivered,
+                });
+            }
+            let release_err = state
+                .staging
+                .as_ref()
+                .and_then(|mla| mla.release_tx(&item.tx_id).err())
+                .map(|e| format!("{:?}", e));
+
+            if let Ok(mut m) = state.last_seq.lock() {
+                let key = (item.to.clone(), item.conv.clone());
+                if !m.contains_key(&key) && m.len() >= MAX_TRACKED_CONVS {
+                    if let Some(oldest) = m.keys().next().cloned() {
+                        m.remove(&oldest);
+                    }
+                }
+                m.insert(key, item.seq);
+            }
+            #[cfg(unix)]
+            let cp_state = state.checkpoint_worker.as_ref().map(|worker| {
+                let marker = crate::core::ProgressMarker {
+                    v: 1,
+                    conv: item.conv.clone(),
+                    msg: item.msg.clone(),
+                    seq: item.seq,
+                    dir: Direction::Outbound,
+                    from: item.from.clone(),
+                    to: item.to.clone(),
+                    state: DeliveryOutcome::Delivered,
+                    frame_len: item.frame_len,
+                };
+                match worker.submit(marker) {
+                    CheckpointNotice::Queued { .. } => "queued".to_string(),
+                    CheckpointNotice::QueueFullDropped { .. } => "queue_full_dropped".to_string(),
+                    CheckpointNotice::Unavailable { .. } => "unavailable".to_string(),
+                    _ => "other".to_string(),
+                }
+            });
+            #[cfg(not(unix))]
+            let cp_state: Option<String> = None;
+
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "ok": true,
+                "idempotent": false,
+                "delivery_id": item.tx_id,
+                "conv": item.conv,
+                "msg": item.msg,
+                "seq": item.seq,
+                "outcome": DeliveryOutcome::Delivered,
+                "state": "Delivered",
+                "received_confirmed": true,
+                "released": release_err.is_none(),
+                "staging_release_error": release_err,
+                "checkpoint_state": cp_state,
+            })
+        }
+        "relay/expire" => {
+            let delivery_id = params
+                .get("delivery_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if delivery_id.is_empty() {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"missing_delivery_id"});
+            }
+            let removed = if let Ok(mut inboxes) = state.mcp_inboxes.lock() {
+                let mut found = None;
+                for q in inboxes.values_mut() {
+                    if let Some(pos) = q.items.iter().position(|it| it.tx_id == delivery_id) {
+                        found = q.items.remove(pos);
+                        break;
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            let Some(item) = removed else {
+                return serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "ok": false,
+                    "error": "delivery_not_found_or_finished",
+                    "delivery_id": delivery_id,
+                });
+            };
+            if let Ok(mut fin) = state.finished_tx.lock() {
+                fin.insert(FinishedTxMeta {
+                    delivery_id: item.tx_id.clone(),
+                    conv: item.conv.clone(),
+                    msg: item.msg.clone(),
+                    from: item.from.clone(),
+                    to: item.to.clone(),
+                    frame_len: item.frame_len,
+                    seq: item.seq,
+                    state: DeliveryTxState::Expired,
+                    outcome: DeliveryOutcome::NotDelivered,
+                });
+            }
+            let release_err = state
+                .staging
+                .as_ref()
+                .and_then(|mla| mla.release_tx(&item.tx_id).err())
+                .map(|e| format!("{:?}", e));
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "ok": true,
+                "delivery_id": item.tx_id,
+                "outcome": DeliveryOutcome::NotDelivered,
+                "state": "Expired",
+                "released": release_err.is_none(),
+                "staging_release_error": release_err,
+            })
+        }
+        "relay/tx_status" => {
+            let delivery_id = params
+                .get("delivery_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if delivery_id.is_empty() {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"missing_delivery_id"});
+            }
+            if let Ok(fin) = state.finished_tx.lock() {
+                if let Some(meta) = fin.map.get(delivery_id) {
+                    return serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "ok": true,
+                        "delivery_id": meta.delivery_id,
+                        "conv": meta.conv,
+                        "msg": meta.msg,
+                        "from": meta.from,
+                        "to": meta.to,
+                        "seq": meta.seq,
+                        "outcome": meta.outcome,
+                        "state": meta.state,
+                        "body_retained": false,
+                    });
+                }
+            }
+            if let Ok(inboxes) = state.mcp_inboxes.lock() {
+                for q in inboxes.values() {
+                    if let Some(item) = q.items.iter().find(|it| it.tx_id == delivery_id) {
+                        return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "ok": true,
+                            "delivery_id": item.tx_id,
+                            "conv": item.conv,
+                            "msg": item.msg,
+                            "from": item.from,
+                            "to": item.to,
+                            "seq": item.seq,
+                            "outcome": DeliveryOutcome::Accepted,
+                            "state": item.state,
+                            "body_retained": true,
+                        });
+                    }
+                }
+            }
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "ok": true,
+                "delivery_id": delivery_id,
+                "state": "NotFound",
+                "body_retained": false,
             })
         }
         "relay/nickname" => {
@@ -736,6 +1049,7 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                             checkpoint_state: None,
                             delivery_stage: None,
                             received_confirmed: Some(false),
+                            delivery_id: None,
                         })
                         .unwrap();
                     };
@@ -753,6 +1067,7 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                             checkpoint_state: None,
                             delivery_stage: None,
                             received_confirmed: Some(false),
+                            delivery_id: None,
                         })
                         .unwrap();
                     }
@@ -769,6 +1084,7 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                                     frame_len: frame.len(),
                                     seq,
                                     tx_id: tx_id.clone(),
+                                    state: DeliveryTxState::Accepted,
                                 });
                                 Ok(())
                             }
@@ -791,6 +1107,7 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                             checkpoint_state: None,
                             delivery_stage: None,
                             received_confirmed: Some(false),
+                            delivery_id: None,
                         })
                         .unwrap();
                     }
@@ -805,6 +1122,7 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                         checkpoint_state: None,
                         delivery_stage: Some("queued_for_mcp_pull".into()),
                         received_confirmed: Some(false),
+                        delivery_id: Some(tx_id),
                     })
                     .unwrap();
                 }
@@ -819,6 +1137,7 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                     checkpoint_state: None,
                     delivery_stage: None,
                     received_confirmed: Some(false),
+                    delivery_id: None,
                 })
                 .unwrap();
             };
@@ -841,6 +1160,7 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                         checkpoint_state: None,
                         delivery_stage: None,
                         received_confirmed: Some(false),
+                        delivery_id: None,
                     })
                     .unwrap();
                 }
@@ -917,6 +1237,7 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
                 checkpoint_state: cp_state,
                 delivery_stage: Some(if delivered { "delivered_tcp" } else { "unconfirmed" }.into()),
                 received_confirmed: Some(delivered),
+                delivery_id: Some(tx_id),
             })
             .unwrap()
         }
@@ -977,6 +1298,7 @@ pub fn run_product_server<P: LangTmpfsPort + 'static>(
         mcp_session_idle_timeout: cfg.mcp_session_idle_timeout,
         mcp_sessions: Mutex::new(BTreeMap::new()),
         mcp_inboxes: Mutex::new(BTreeMap::new()),
+        finished_tx: Mutex::new(FinishedTxLedger::new()),
         service_directory: cfg.service_directory,
     });
 
@@ -1135,6 +1457,7 @@ pub fn spawn_peer_receiver(
                                         checkpoint_state: None,
                                         delivery_stage: None,
                                         received_confirmed: Some(true),
+                                        delivery_id: None,
                                     };
                                     if let Ok(mut b) = serde_json::to_vec(&rep) {
                                         b.push(b'\n');

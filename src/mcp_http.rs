@@ -152,12 +152,45 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "relay_recv",
-                "description": "Pull queued LangP frames addressed to this MCP session's registered subject from MLA tmpfs and release their staging areas.",
+                "description": "Non-destructive pull of uncommitted LangP frames addressed to this MCP session's subject from MLA tmpfs. Does NOT commit or release the body; call relay_ack to commit.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "max_items": { "type": "integer", "minimum": 1, "maximum": 32 }
                     }
+                }
+            },
+            {
+                "name": "relay_ack",
+                "description": "Explicitly acknowledge receipt of a delivery_id to commit it as Delivered and release its MLA tmpfs staging area (idempotent).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "delivery_id": { "type": "string" }
+                    },
+                    "required": ["delivery_id"]
+                }
+            },
+            {
+                "name": "relay_tx_status",
+                "description": "Query delivery transaction state (Accepted, Fetched, Delivered, Expired, or NotFound) without exposing message bodies.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "delivery_id": { "type": "string" }
+                    },
+                    "required": ["delivery_id"]
+                }
+            },
+            {
+                "name": "relay_expire",
+                "description": "Explicitly expire an uncommitted delivery as NotDelivered and release its MLA tmpfs staging area.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "delivery_id": { "type": "string" }
+                    },
+                    "required": ["delivery_id"]
                 }
             },
             {
@@ -292,6 +325,9 @@ fn tool_name_to_dispatch(name: &str) -> Option<ToolDispatch> {
         "relay_poll_notices" => Some(ToolDispatch::Relay("relay/poll_notices")),
         "relay_roster" => Some(ToolDispatch::Relay("relay/roster")),
         "relay_recv" => Some(ToolDispatch::Relay("relay/recv")),
+        "relay_ack" => Some(ToolDispatch::Relay("relay/ack")),
+        "relay_tx_status" => Some(ToolDispatch::Relay("relay/tx_status")),
+        "relay_expire" => Some(ToolDispatch::Relay("relay/expire")),
         "relay_deliver" => Some(ToolDispatch::Relay("relay/deliver")),
         "relay_sync" => Some(ToolDispatch::Relay("relay/sync")),
         "relay_status" => Some(ToolDispatch::Relay("relay/status")),
