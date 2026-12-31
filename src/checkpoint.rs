@@ -1,21 +1,24 @@
 //! P5: CLEAR minimal progress checkpoint adapter (COSM-CLEAR `89ee1e9` UDS contract).
 //!
-//! R06: Uses collision-resistant deterministic SHA-256 log names (no ambiguous
-//!      concatenation, no truncation).
-//! R07: Strictly distinguishes CLEAR generation numbers (`clear_generation`)
-//!      from communication message sequence numbers (`msg_seq`), validates all
-//!      required `PendingTicket` fields (never guesses missing generations),
-//!      separates Queued / PendingAsync / RecordedDurable / Unknown / Unavailable,
-//!      runs CLEAR UDS I/O on a dedicated background worker thread decoupled from
-//!      delivery, and zeroizes serialized request buffers containing credentials.
+//! IMPLEMENT-003 §1:
+//! - Lock separation: `ClearCheckpointWorker` holds the queue mutex ONLY during
+//!   enqueue/dequeue. External CLEAR UDS I/O runs completely unlocked so a slow or
+//!   unresponsive CLEAR never stalls delivery.
+//! - Boot-unique `operation_id` prefix prevents reuse across Relay restarts.
+//! - `PendingTicket.target` verified against `COSM-CLEAR/src/lib.rs` `CanonicalId::hex()`
+//!   (`hex_encode(&self.name)`).
+//! - Processing results and drop/unknown/unavailable counters are retained and inspectable.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Condvar, Mutex,
+};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,28 +27,29 @@ use zeroize::Zeroize;
 use crate::core::ProgressMarker;
 
 pub const MAX_CLEAR_HEADER_BYTES: usize = 4 * 1024;
+pub const MAX_CLEAR_RESP_BYTES: usize = 64 * 1024;
 pub const MAX_TRACKED_CLEAR_LOGS: usize = 4096;
 
-/// Strictly distinguishes checkpoint lifecycle states (R07).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckpointNotice {
-    /// Queued in Relay's bounded volatile memory queue (not yet sent to CLEAR).
     Queued { msg_seq: u64 },
-    /// Accepted by CLEAR `append_async` (PendingTicket; NOT durable).
     PendingAsync { msg_seq: u64, clear_pending_generation: u64 },
-    /// Confirmed durable by CLEAR (`durable == true`).
     RecordedDurable { msg_seq: u64, clear_confirmed_generation: u64 },
-    /// Dropped because bounded queue reached capacity.
     QueueFullDropped { msg_seq: u64 },
-    /// CLEAR unreachable / I/O error.
     Unavailable { msg_seq: u64 },
-    /// Indeterminate (missing ticket fields, stale CAS, or unverified receipt).
     Unknown { msg_seq: u64 },
-    /// Checkpoint disabled in configuration.
     Disabled,
 }
 
-/// Strictly distinguishes CLEAR storage generation from communication message seq (R07).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointStats {
+    pub queued: usize,
+    pub accepted_async: u64,
+    pub dropped: u64,
+    pub unknown: u64,
+    pub unavailable: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProgressPosition {
     Known {
@@ -83,6 +87,15 @@ impl Drop for ClearCheckpointConfig {
     }
 }
 
+fn generate_boot_prefix(base: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    format!("{}-{}-{:x}", base, pid, nanos & 0xffff_ffff_ffff)
+}
+
 impl ClearCheckpointConfig {
     pub fn from_credential_file(
         socket_path: PathBuf,
@@ -98,12 +111,13 @@ impl ClearCheckpointConfig {
         }
         let credential = String::from_utf8(raw)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "utf8"))?;
+        let base_prefix = op_prefix.into();
         Ok(Self {
             socket_path,
             service_uid: service_uid.into(),
             credential,
             log_kind: log_kind.into(),
-            op_prefix: op_prefix.into(),
+            op_prefix: generate_boot_prefix(&base_prefix),
             max_queue_len,
             timeout: Duration::from_secs(2),
         })
@@ -116,7 +130,6 @@ impl ClearCheckpointConfig {
 }
 
 /// R06: Collision-resistant deterministic log name using length-prefixed SHA-256.
-/// Format: `relay-<first 32 lowercase hex chars of SHA-256>` (38 bytes fixed, <= 100).
 pub fn deterministic_log_name(dest: &str, conv: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"COSM-RELAY-CP-V1\0");
@@ -208,11 +221,12 @@ struct QueuedMarker {
 #[cfg(unix)]
 pub struct ClearCheckpointClient {
     config: ClearCheckpointConfig,
-    queue: VecDeque<QueuedMarker>,
     gen_by_dest: BTreeMap<String, u64>,
-    dropped_count: u64,
-    accepted_async_count: u64,
-    unknown_count: u64,
+    op_seq: u64,
+    pub dropped_count: u64,
+    pub accepted_async_count: u64,
+    pub unknown_count: u64,
+    pub unavailable_count: u64,
 }
 
 #[cfg(unix)]
@@ -220,28 +234,17 @@ impl ClearCheckpointClient {
     pub fn new(config: ClearCheckpointConfig) -> Self {
         Self {
             config,
-            queue: VecDeque::new(),
             gen_by_dest: BTreeMap::new(),
+            op_seq: 0,
             dropped_count: 0,
             accepted_async_count: 0,
             unknown_count: 0,
+            unavailable_count: 0,
         }
     }
 
-    pub fn queued_len(&self) -> usize {
-        self.queue.len()
-    }
-
-    pub fn dropped_count(&self) -> u64 {
-        self.dropped_count
-    }
-
-    pub fn recorded_count(&self) -> u64 {
-        self.accepted_async_count
-    }
-
-    pub fn unknown_count(&self) -> u64 {
-        self.unknown_count
+    pub fn max_queue_len(&self) -> usize {
+        self.config.max_queue_len
     }
 
     pub fn log_name_for(marker: &ProgressMarker) -> String {
@@ -275,7 +278,7 @@ impl ClearCheckpointClient {
             stream.set_read_timeout(Some(self.config.timeout))?;
             stream.set_write_timeout(Some(self.config.timeout))?;
             write_frame(&mut stream, &header)?;
-            let resp_bytes = read_frame(&mut stream, 1024 * 1024)?;
+            let resp_bytes = read_frame(&mut stream, MAX_CLEAR_RESP_BYTES)?;
             let resp: IpcResp = serde_json::from_slice(&resp_bytes)
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad json"))?;
             if !resp.ok {
@@ -283,7 +286,7 @@ impl ClearCheckpointClient {
             }
             if resp.ready == Some(true) {
                 write_frame(&mut stream, body.unwrap_or(&[]))?;
-                let final_bytes = read_frame(&mut stream, 1024 * 1024)?;
+                let final_bytes = read_frame(&mut stream, MAX_CLEAR_RESP_BYTES)?;
                 let final_resp: IpcResp = serde_json::from_slice(&final_bytes).map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "bad final")
                 })?;
@@ -291,13 +294,10 @@ impl ClearCheckpointClient {
             }
             Ok(resp)
         })();
-        // R07: Always zeroize serialized header containing credential bytes.
         header.zeroize();
         res
     }
 
-    /// Query current CLEAR storage generation using service credential only.
-    /// Does NOT guess communication `msg_seq` when unavailable.
     pub fn query_progress_position(&mut self, dest_log: &str) -> ProgressPosition {
         let req = IpcReq {
             method: "status",
@@ -339,29 +339,6 @@ impl ClearCheckpointClient {
         }
     }
 
-    /// Enqueue a minimal progress marker into the bounded queue.
-    /// Never blocks delivery and never retains message body bytes.
-    pub fn enqueue(&mut self, marker: ProgressMarker) -> CheckpointNotice {
-        if self.queue.len() >= self.config.max_queue_len {
-            self.dropped_count += 1;
-            return CheckpointNotice::QueueFullDropped { msg_seq: marker.seq };
-        }
-        let dest_log = Self::log_name_for(&marker);
-        let Ok(mut payload) = serde_json::to_vec(&marker) else {
-            self.dropped_count += 1;
-            return CheckpointNotice::Unavailable { msg_seq: marker.seq };
-        };
-        payload.push(b'\n');
-        let msg_seq = marker.seq;
-        self.queue.push_back(QueuedMarker {
-            dest_log,
-            marker,
-            payload,
-        });
-        CheckpointNotice::Queued { msg_seq }
-    }
-
-    /// Validate all required `PendingTicket` fields (R07: never guess missing fields).
     fn validate_pending_ticket(
         result: Option<&serde_json::Value>,
         expected_target_hex: &str,
@@ -378,162 +355,206 @@ impl ClearCheckpointClient {
         Some(pending_gen)
     }
 
-    /// Drain bounded queue via CLEAR `append_async`.
-    /// Never claims durable confirmation for a `PendingTicket`.
-    pub fn drain_async(&mut self) -> Vec<CheckpointNotice> {
-        let mut notices = Vec::new();
-        while let Some(item) = self.queue.pop_front() {
-            let expected_gen = match self.gen_by_dest.get(&item.dest_log).copied() {
-                Some(g) => g,
-                None => match self.query_progress_position(&item.dest_log) {
-                    ProgressPosition::Known {
-                        clear_generation, ..
-                    } => clear_generation,
-                    ProgressPosition::Unknown => {
-                        self.dropped_count += 1;
-                        notices.push(CheckpointNotice::Unavailable {
+    fn send_one(&mut self, item: QueuedMarker) -> CheckpointNotice {
+        let expected_gen = match self.gen_by_dest.get(&item.dest_log).copied() {
+            Some(g) => g,
+            None => match self.query_progress_position(&item.dest_log) {
+                ProgressPosition::Known {
+                    clear_generation, ..
+                } => clear_generation,
+                ProgressPosition::Unknown => {
+                    self.unavailable_count += 1;
+                    return CheckpointNotice::Unavailable {
+                        msg_seq: item.marker.seq,
+                    };
+                }
+            },
+        };
+        self.op_seq = self.op_seq.saturating_add(1);
+        let op_id = format!("{}-{}", self.config.op_prefix, self.op_seq);
+        let target_hex = hex_encode(item.dest_log.as_bytes());
+        let req = IpcReq {
+            method: "append_async",
+            auth_uid: &self.config.service_uid,
+            auth_kind: "service",
+            credential: &self.config.credential,
+            kind: Some(&self.config.log_kind),
+            name: Some(&item.dest_log),
+            expected_generation: Some(expected_gen),
+            operation_id: Some(&op_id),
+            body_len: item.payload.len(),
+        };
+        match self.exchange(&req, Some(&item.payload)) {
+            Ok(resp) if resp.ok => {
+                match Self::validate_pending_ticket(resp.result.as_ref(), &target_hex, &op_id) {
+                    Some(pending_gen) => {
+                        self.record_generation(item.dest_log, pending_gen);
+                        self.accepted_async_count += 1;
+                        CheckpointNotice::PendingAsync {
                             msg_seq: item.marker.seq,
-                        });
-                        continue;
-                    }
-                },
-            };
-            let op_id = format!(
-                "{}-{}-{}",
-                self.config.op_prefix, item.dest_log, item.marker.seq
-            );
-            let target_hex = hex_encode(item.dest_log.as_bytes());
-            let req = IpcReq {
-                method: "append_async",
-                auth_uid: &self.config.service_uid,
-                auth_kind: "service",
-                credential: &self.config.credential,
-                kind: Some(&self.config.log_kind),
-                name: Some(&item.dest_log),
-                expected_generation: Some(expected_gen),
-                operation_id: Some(&op_id),
-                body_len: item.payload.len(),
-            };
-            match self.exchange(&req, Some(&item.payload)) {
-                Ok(resp) if resp.ok => {
-                    match Self::validate_pending_ticket(
-                        resp.result.as_ref(),
-                        &target_hex,
-                        &op_id,
-                    ) {
-                        Some(pending_gen) => {
-                            self.record_generation(item.dest_log, pending_gen);
-                            self.accepted_async_count += 1;
-                            notices.push(CheckpointNotice::PendingAsync {
-                                msg_seq: item.marker.seq,
-                                clear_pending_generation: pending_gen,
-                            });
+                            clear_pending_generation: pending_gen,
                         }
-                        None => {
-                            // Never guess missing generation fields.
-                            self.unknown_count += 1;
-                            notices.push(CheckpointNotice::Unknown {
-                                msg_seq: item.marker.seq,
-                            });
+                    }
+                    None => {
+                        self.unknown_count += 1;
+                        CheckpointNotice::Unknown {
+                            msg_seq: item.marker.seq,
                         }
                     }
                 }
-                Ok(_) => {
-                    self.unknown_count += 1;
-                    notices.push(CheckpointNotice::Unknown {
-                        msg_seq: item.marker.seq,
-                    });
+            }
+            Ok(_) => {
+                self.unknown_count += 1;
+                CheckpointNotice::Unknown {
+                    msg_seq: item.marker.seq,
                 }
-                Err(_) => {
-                    self.dropped_count += 1;
-                    notices.push(CheckpointNotice::Unavailable {
-                        msg_seq: item.marker.seq,
-                    });
+            }
+            Err(_) => {
+                self.unavailable_count += 1;
+                CheckpointNotice::Unavailable {
+                    msg_seq: item.marker.seq,
                 }
             }
         }
-        notices
     }
 }
 
-/// R07: Background CLEAR checkpoint worker decoupled from the delivery hot path.
+/// Lock-separated background CLEAR checkpoint worker.
+///
+/// The queue mutex is held ONLY during enqueue/dequeue. External CLEAR UDS I/O
+/// runs strictly outside any lock, so delivery never waits on CLEAR.
 #[cfg(unix)]
 pub struct ClearCheckpointWorker {
-    tx: Arc<(Mutex<ClearCheckpointClient>, Condvar, Mutex<bool>)>,
+    queue: Arc<(Mutex<VecDeque<QueuedMarker>>, Condvar)>,
+    max_queue_len: usize,
+    stop: Arc<AtomicBool>,
+    accepted_async: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+    unknown: Arc<AtomicU64>,
+    unavailable: Arc<AtomicU64>,
+    last_notice: Arc<Mutex<Option<CheckpointNotice>>>,
     handle: Option<JoinHandle<()>>,
 }
 
 #[cfg(unix)]
 impl ClearCheckpointWorker {
-    pub fn start(client: ClearCheckpointClient) -> Self {
-        let shared = Arc::new((
-            Mutex::new(client),
-            Condvar::new(),
-            Mutex::new(false),
-        ));
-        let bg = Arc::clone(&shared);
+    pub fn start(mut client: ClearCheckpointClient) -> Self {
+        let max_queue_len = client.max_queue_len();
+        let queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_async = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let unknown = Arc::new(AtomicU64::new(0));
+        let unavailable = Arc::new(AtomicU64::new(0));
+        let last_notice = Arc::new(Mutex::new(None));
+
+        let q_bg = Arc::clone(&queue);
+        let stop_bg = Arc::clone(&stop);
+        let acc_bg = Arc::clone(&accepted_async);
+        let unk_bg = Arc::clone(&unknown);
+        let unav_bg = Arc::clone(&unavailable);
+        let last_bg = Arc::clone(&last_notice);
+
         let handle = std::thread::spawn(move || loop {
-            let mut should_stop = false;
-            {
-                let (lock, cvar, stop_lock) = &*bg;
-                let mut cli = match lock.lock() {
+            // 1. Acquire lock ONLY to pop one item.
+            let next_item = {
+                let (lock, cvar) = &*q_bg;
+                let mut q = match lock.lock() {
                     Ok(g) => g,
                     Err(_) => break,
                 };
-                if cli.queued_len() == 0 {
-                    should_stop = *stop_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if should_stop {
+                if q.is_empty() {
+                    if stop_bg.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _ = cvar.wait_timeout(cli, Duration::from_millis(50));
+                    let _ = cvar.wait_timeout(q, Duration::from_millis(50));
                     continue;
                 }
-                let _ = cli.drain_async();
-            }
-            if should_stop {
-                break;
+                q.pop_front()
+            };
+            // 2. Perform external CLEAR UDS I/O completely UNLOCKED.
+            if let Some(item) = next_item {
+                let notice = client.send_one(item);
+                match &notice {
+                    CheckpointNotice::PendingAsync { .. } => {
+                        acc_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    CheckpointNotice::Unknown { .. } => {
+                        unk_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    CheckpointNotice::Unavailable { .. } => {
+                        unav_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                if let Ok(mut ln) = last_bg.lock() {
+                    *ln = Some(notice);
+                }
             }
         });
+
         Self {
-            tx: shared,
+            queue,
+            max_queue_len,
+            stop,
+            accepted_async,
+            dropped,
+            unknown,
+            unavailable,
+            last_notice,
             handle: Some(handle),
         }
     }
 
-    /// Non-blocking enqueue into the decoupled worker's bounded queue.
+    /// Non-blocking enqueue: holds the queue mutex only for the in-memory push.
     pub fn submit(&self, marker: ProgressMarker) -> CheckpointNotice {
-        let (lock, cvar, _) = &*self.tx;
-        let Ok(mut cli) = lock.lock() else {
+        let dest_log = ClearCheckpointClient::log_name_for(&marker);
+        let Ok(mut payload) = serde_json::to_vec(&marker) else {
+            self.unavailable.fetch_add(1, Ordering::SeqCst);
             return CheckpointNotice::Unavailable { msg_seq: marker.seq };
         };
-        let notice = cli.enqueue(marker);
+        payload.push(b'\n');
+        let msg_seq = marker.seq;
+
+        let (lock, cvar) = &*self.queue;
+        let Ok(mut q) = lock.lock() else {
+            self.unavailable.fetch_add(1, Ordering::SeqCst);
+            return CheckpointNotice::Unavailable { msg_seq };
+        };
+        if q.len() >= self.max_queue_len {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+            return CheckpointNotice::QueueFullDropped { msg_seq };
+        }
+        q.push_back(QueuedMarker {
+            dest_log,
+            marker,
+            payload,
+        });
         cvar.notify_one();
-        notice
+        CheckpointNotice::Queued { msg_seq }
     }
 
-    pub fn stats(&self) -> (usize, u64, u64, u64) {
-        let (lock, _, _) = &*self.tx;
-        if let Ok(cli) = lock.lock() {
-            (
-                cli.queued_len(),
-                cli.recorded_count(),
-                cli.dropped_count(),
-                cli.unknown_count(),
-            )
-        } else {
-            (0, 0, 0, 0)
+    pub fn stats(&self) -> CheckpointStats {
+        let queued = self.queue.0.lock().map(|q| q.len()).unwrap_or(0);
+        CheckpointStats {
+            queued,
+            accepted_async: self.accepted_async.load(Ordering::SeqCst),
+            dropped: self.dropped.load(Ordering::SeqCst),
+            unknown: self.unknown.load(Ordering::SeqCst),
+            unavailable: self.unavailable.load(Ordering::SeqCst),
         }
+    }
+
+    pub fn last_notice(&self) -> Option<CheckpointNotice> {
+        self.last_notice.lock().ok().and_then(|g| g.clone())
     }
 }
 
 #[cfg(unix)]
 impl Drop for ClearCheckpointWorker {
     fn drop(&mut self) {
-        let (_, cvar, stop_lock) = &*self.tx;
-        if let Ok(mut s) = stop_lock.lock() {
-            *s = true;
-        }
-        cvar.notify_all();
+        self.stop.store(true, Ordering::SeqCst);
+        self.queue.1.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

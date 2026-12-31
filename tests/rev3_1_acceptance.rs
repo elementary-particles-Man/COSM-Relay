@@ -18,7 +18,7 @@ use cosm_relay::checkpoint::{
 use cosm_relay::core::{DeliveryOutcome, Direction};
 use cosm_relay::gate::{IpCidr, LanGate, SubjectIdentity};
 use cosm_relay::presence::{PresenceRegistry, DUPLICATE_NICKNAME_NOTICE};
-use cosm_relay::runtime::RelayRuntime;
+use cosm_relay::runtime::{RelayFrameRequest, RelayRuntime};
 use cosm_relay::staging::MlaStaging;
 use cosm_relay::transport::{send_frame_tcp, spawn_peer_receiver};
 use memlib2ai_core::lang_tmpfs::LangTmpfs;
@@ -223,12 +223,14 @@ fn t01_t06_t07_t08_real_tcp_langp_mla_clear_worker_e2e() {
     for (i, frame) in frags.iter().enumerate() {
         let res = rt
             .relay_frame(
-                "conv-1",
-                &format!("msg-{}", i),
-                "peer-a",
-                "peer-b",
-                Direction::Outbound,
-                frame,
+                RelayFrameRequest {
+                    conv: "conv-1",
+                    msg: &format!("msg-{}", i),
+                    from: "peer-a",
+                    to: "peer-b",
+                    dir: Direction::Outbound,
+                    frame,
+                },
                 |_to, f| {
                     send_frame_tcp(
                         peer_b_addr,
@@ -276,12 +278,14 @@ fn t01_t06_t07_t08_real_tcp_langp_mla_clear_worker_e2e() {
     let extra = encode_phase0_frame(TOKEN_LIVE_STATE_DELTA, 0, b"still-alive").unwrap();
     let res2 = rt
         .relay_frame(
-            "conv-1",
-            "msg-after-down",
-            "peer-a",
-            "peer-b",
-            Direction::Outbound,
-            &extra,
+            RelayFrameRequest {
+                conv: "conv-1",
+                msg: "msg-after-down",
+                from: "peer-a",
+                to: "peer-b",
+                dir: Direction::Outbound,
+                frame: &extra,
+            },
             |_to, f| {
                 send_frame_tcp(
                     peer_b_addr,
@@ -372,7 +376,17 @@ fn t09_unit_10k_frames_constant_memory() {
     let t0 = Instant::now();
     for i in 0..10_000u64 {
         let res = rt
-            .relay_frame("conv", &format!("m-{}", i), "a", "b", Direction::Outbound, &frame, |_, _| DeliveryOutcome::Delivered)
+            .relay_frame(
+                RelayFrameRequest {
+                    conv: "conv",
+                    msg: &format!("m-{}", i),
+                    from: "a",
+                    to: "b",
+                    dir: Direction::Outbound,
+                    frame: &frame,
+                },
+                |_, _| DeliveryOutcome::Delivered,
+            )
             .unwrap();
         assert_eq!(res.receipt.outcome, DeliveryOutcome::Delivered);
     }
