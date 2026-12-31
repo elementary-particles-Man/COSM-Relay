@@ -118,6 +118,7 @@ struct DirectoryInner {
 }
 
 pub struct ServiceDirectory {
+    relay_instance_id: String,
     enabled: bool,
     max_services: usize,
     default_ttl_secs: u64,
@@ -126,6 +127,14 @@ pub struct ServiceDirectory {
     allowed_schemes: Vec<String>,
     rules: BTreeMap<String, ServiceRule>,
     inner: Mutex<DirectoryInner>,
+}
+
+fn generate_relay_instance_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("relay-{}-{:x}", std::process::id(), nanos)
 }
 
 fn now_unix_ms() -> u64 {
@@ -165,33 +174,12 @@ fn validate_service_url(
     if authority.contains('@') {
         return Err("url_userinfo_forbidden");
     }
-    // Reject secret-bearing query/fragment keys
-    if let Some((_, query_part)) = trimmed.split_once('?') {
-        let query_only = query_part.split('#').next().unwrap_or(query_part);
-        for pair in query_only.split('&') {
-            if let Some((k, _)) = pair.split_once('=') {
-                let kl = k.to_ascii_lowercase();
-                if matches!(
-                    kl.as_str(),
-                    "token"
-                        | "access_token"
-                        | "bearer"
-                        | "secret"
-                        | "password"
-                        | "api_key"
-                        | "apikey"
-                        | "key"
-                        | "auth"
-                        | "credential"
-                ) {
-                    return Err("url_secret_param_forbidden");
-                }
-            }
-        }
+    // Initial contract forbids query strings and fragments entirely.
+    if trimmed.contains('?') {
+        return Err("url_query_forbidden");
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("bearer ") || lower.contains("authorization=") {
-        return Err("url_secret_param_forbidden");
+    if trimmed.contains('#') {
+        return Err("url_fragment_forbidden");
     }
     Ok(())
 }
@@ -236,6 +224,7 @@ impl ServiceDirectory {
             );
         }
         Ok(Self {
+            relay_instance_id: generate_relay_instance_id(),
             enabled: cfg.enabled,
             max_services: cfg.max_services,
             default_ttl_secs: cfg.default_ttl_secs,
@@ -253,6 +242,10 @@ impl ServiceDirectory {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn relay_instance_id(&self) -> &str {
+        &self.relay_instance_id
     }
 
     fn verify_write_auth(
@@ -280,6 +273,18 @@ impl ServiceDirectory {
     pub fn register_or_update(&self, params: &Value, is_update: bool) -> Value {
         if !self.enabled {
             return json!({"ok": false, "error": "service_directory_disabled"});
+        }
+        if let Some(expected_inst) = params
+            .get("expected_relay_instance_id")
+            .and_then(|v| v.as_str())
+        {
+            if expected_inst != self.relay_instance_id {
+                return json!({
+                    "ok": false,
+                    "error": "relay_instance_mismatch",
+                    "relay_instance_id": self.relay_instance_id
+                });
+            }
         }
         let service_id = params
             .get("service_id")
@@ -372,8 +377,10 @@ impl ServiceDirectory {
                     && existing.fingerprint == fingerprint
                     && existing.instance_label == instance_label;
                 if same_content {
+                    // Idempotent resend MUST NOT extend TTL.
                     return json!({
                         "ok": true,
+                        "relay_instance_id": self.relay_instance_id,
                         "idempotent": true,
                         "record": existing
                     });
@@ -433,6 +440,7 @@ impl ServiceDirectory {
 
         json!({
             "ok": true,
+            "relay_instance_id": self.relay_instance_id,
             "idempotent": false,
             "record": record
         })
@@ -483,6 +491,7 @@ impl ServiceDirectory {
         if matches.is_empty() {
             return json!({
                 "ok": true,
+                "relay_instance_id": self.relay_instance_id,
                 "service_id": service_id,
                 "status": ServiceStatus::Unregistered,
                 "reachability": "unverified",
@@ -496,6 +505,7 @@ impl ServiceDirectory {
         };
         json!({
             "ok": true,
+            "relay_instance_id": self.relay_instance_id,
             "service_id": service_id,
             "status": primary_status,
             "reachability": "unverified",
@@ -521,6 +531,7 @@ impl ServiceDirectory {
         }
         json!({
             "ok": true,
+            "relay_instance_id": self.relay_instance_id,
             "relay_generation": inner.relay_gen,
             "services": items
         })
@@ -534,9 +545,55 @@ impl ServiceDirectory {
             .get("since_generation")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let req_instance = params.get("relay_instance_id").and_then(|v| v.as_str());
         let Ok(inner) = self.inner.lock() else {
             return json!({"ok": false, "error": "directory_lock_failed"});
         };
+        let oldest_available_base_generation = inner
+            .changes
+            .front()
+            .map(|c| c.relay_generation.saturating_sub(1))
+            .unwrap_or(inner.relay_gen);
+
+        if let Some(inst) = req_instance {
+            if inst != self.relay_instance_id {
+                return json!({
+                    "ok": true,
+                    "relay_instance_id": self.relay_instance_id,
+                    "since_generation": since_gen,
+                    "current_relay_generation": inner.relay_gen,
+                    "oldest_available_base_generation": oldest_available_base_generation,
+                    "full_resync_required": true,
+                    "resync_reason": "instance_mismatch",
+                    "changes": []
+                });
+            }
+        }
+        if since_gen > inner.relay_gen {
+            return json!({
+                "ok": true,
+                "relay_instance_id": self.relay_instance_id,
+                "since_generation": since_gen,
+                "current_relay_generation": inner.relay_gen,
+                "oldest_available_base_generation": oldest_available_base_generation,
+                "full_resync_required": true,
+                "resync_reason": "future_generation",
+                "changes": []
+            });
+        }
+        if since_gen < oldest_available_base_generation {
+            return json!({
+                "ok": true,
+                "relay_instance_id": self.relay_instance_id,
+                "since_generation": since_gen,
+                "current_relay_generation": inner.relay_gen,
+                "oldest_available_base_generation": oldest_available_base_generation,
+                "full_resync_required": true,
+                "resync_reason": "generation_evicted",
+                "changes": []
+            });
+        }
+
         let entries: Vec<ChangeEntry> = inner
             .changes
             .iter()
@@ -545,8 +602,12 @@ impl ServiceDirectory {
             .collect();
         json!({
             "ok": true,
+            "relay_instance_id": self.relay_instance_id,
             "since_generation": since_gen,
             "current_relay_generation": inner.relay_gen,
+            "oldest_available_base_generation": oldest_available_base_generation,
+            "full_resync_required": false,
+            "resync_reason": Value::Null,
             "changes": entries
         })
     }

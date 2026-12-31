@@ -193,7 +193,8 @@ fn mcp_tools_list() -> Value {
                         "source_generation": { "type": "integer", "minimum": 1 },
                         "ttl_secs": { "type": "integer", "minimum": 1 },
                         "fingerprint": { "type": "string" },
-                        "instance_label": { "type": "string" }
+                        "instance_label": { "type": "string" },
+                        "expected_relay_instance_id": { "type": "string" }
                     },
                     "required": ["service_id", "url", "principal", "credential", "source_generation"]
                 }
@@ -214,7 +215,8 @@ fn mcp_tools_list() -> Value {
                         "source_generation": { "type": "integer", "minimum": 1 },
                         "ttl_secs": { "type": "integer", "minimum": 1 },
                         "fingerprint": { "type": "string" },
-                        "instance_label": { "type": "string" }
+                        "instance_label": { "type": "string" },
+                        "expected_relay_instance_id": { "type": "string" }
                     },
                     "required": ["service_id", "url", "principal", "credential", "source_generation"]
                 }
@@ -245,7 +247,8 @@ fn mcp_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "since_generation": { "type": "integer", "minimum": 0 }
+                        "since_generation": { "type": "integer", "minimum": 0 },
+                        "relay_instance_id": { "type": "string" }
                     }
                 }
             }

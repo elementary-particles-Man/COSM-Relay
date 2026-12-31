@@ -64,3 +64,42 @@
 
 - **MLA 登録**: 本セッション環境に MLA 登録ツールが接続されていないため、ADMIN 登録用の原本パス・SHA-256 を最終報告へ提示する。
 - **後続工程**: BRG-ECO Chrome アドオンとの結合試験、独立「関所」の実装、実本番 Quick Tunnel からの登録運用連携（本番 MLA・Quick Tunnel は無改変・無停止）。
+
+
+---
+
+## 4. 最終追補（BRG-ECO 接続契約確定・引渡し）
+
+- **BASE_COMMIT**: `123b7a90a6901000dce6fb5e42f3c6ed03c48911`
+- **API 契約書（実 Release バイナリ採取値と完全一致）**:
+  - パス: `docs/BRG-ECO_SERVICE_DIRECTORY_API_CONTRACT.md`
+  - SHA-256: `7d1fc044dcf06f31e09848bf19c65b4aeb7be4fd5550b3094b39a4ba881ace41`
+- **追補実装内容 (`src/service_directory.rs`, `src/mcp_http.rs`)**:
+  - 起動ごとに一意な `relay_instance_id` (`relay-{pid}-{nanos:x}`) を生成し、`register` / `update` / `resolve` / `list` / `changes` の全正常応答へ付与。
+  - `register` / `update` に `expected_relay_instance_id` を追加し、Relay 再起動後の旧インスタンス向け遅延通知を `relay_instance_mismatch` で拒否。
+  - `changes` に `relay_instance_id`, `current_relay_generation`, `oldest_available_base_generation`, `full_resync_required`, `resync_reason` を追加。`instance_mismatch` / `generation_evicted` / `future_generation` を空差分として扱わず全件再取得を明示要求。
+  - `list` は単一 `Mutex` ロック内で同一スナップショットを取得。
+  - 同一世代の冪等再送で TTL を延長しないことを保証。
+  - URL 検証を厳格化し、初期契約で不要な query (`?`) と fragment (`#`) および userinfo (`@`) を拒否 (`url_query_forbidden` / `url_fragment_forbidden` / `url_userinfo_forbidden`)。
+- **追補検証結果（Release 実バイナリ、`192.168.234.7`）**:
+  - `cargo clippy --offline --features mla-tmpfs-core --lib --bins -- -D warnings`: **PASS** (`cosm-relay` 警告ゼロ)
+  - `cargo test --offline --features mla-tmpfs-core`: **PASS** (`rev3_1_acceptance` 5/5)
+  - `cargo build --release --offline --features mla-tmpfs-core`: **PASS**
+  - `PASS[idempotent-no-ttl-extend]`: 冪等再送時に `expires_at_unix_ms` 不変
+  - `PASS[same-url-ttl-extend]`: URL 不変でも `source_generation=2` 更新で `expires_at_unix_ms` 延長
+  - `PASS[url-query-fragment-reject]`: query / fragment URL 拒否
+  - `PASS[changes-bounds]`: `max_changes=3` で保持内3件・範囲外 `generation_evicted`・未来世代 `future_generation` すべて `full_resync_required: true`
+  - `PASS[relay-restart-instance]`: 再起動前後で `relay_instance_id` 変更 (`relay-1093732-18f66e449c5a9ece` != `relay-1093750-18f66e44a47dea11`)、`changes` と `register` 双方で不一致検知
+- **T01〜T12 要求元定義・実施試験対応表**:
+  - `T01`: 登録・照会・`Registered != Reachable` (`reachability: "unverified"`) / **PASS**
+  - `T02`: 単調更新・差分取得 (`changes`) / **PASS**
+  - `T03`: 旧 `source_generation` / 旧 `boot_generation` 遅延到着拒否 / **PASS**
+  - `T04`: 同一世代冪等受理（TTL非延長）・競合拒否 / **PASS**
+  - `T05`: 未許可主体・誤資格拒否 / **PASS**
+  - `T06`: userinfo・query・fragment・非HTTPS `public_https` 拒否 / **PASS**
+  - `T07`: 8並列同時更新の原子性 / **PASS**
+  - `T08`: TTL失効 (`expired`)・照会時判定契約 / **PASS**
+  - `T09`: Relay 再起動後の `relay_instance_id` 変更・`unregistered`・再登録要件 / **PASS**
+  - `T10`: JSON 編集による新規サービス追加（再コンパイルなし） / **PASS**
+  - `T11`: 解決済み模擬 URL への実 MCP `initialize` / `tools/list` 成立 / **PASS**
+  - `T12`: 資格情報非露出・既存機能回帰なし / **PASS**
