@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,12 @@ pub(crate) struct RouteEntry {
 
 pub(crate) type SubjectSlot = Arc<Mutex<Option<String>>>;
 
+pub(crate) struct McpSessionEntry {
+    pub(crate) subject_slot: SubjectSlot,
+    pub(crate) last_active: Instant,
+    pub(crate) in_flight_ops: usize,
+}
+
 pub struct RelaySharedState<P: LangTmpfsPort + 'static> {
     pub(crate) presence: Mutex<PresenceRegistry>,
     pub(crate) routes: Mutex<BTreeMap<String, RouteEntry>>,
@@ -88,7 +94,8 @@ pub struct RelaySharedState<P: LangTmpfsPort + 'static> {
     pub(crate) forward_timeout: Duration,
     pub(crate) mcp_endpoint: String,
     pub(crate) mcp_public_url: String,
-    pub(crate) mcp_sessions: Mutex<BTreeMap<String, SubjectSlot>>,
+    pub(crate) mcp_session_idle_timeout: Duration,
+    pub(crate) mcp_sessions: Mutex<BTreeMap<String, McpSessionEntry>>,
 }
 
 impl<P: LangTmpfsPort + 'static> RelaySharedState<P> {
@@ -251,6 +258,39 @@ pub struct ProductServerConfig {
     pub forward_timeout: Duration,
     pub mcp_endpoint: String,
     pub mcp_public_url: String,
+    pub mcp_session_idle_timeout: Duration,
+}
+
+pub(crate) fn reap_expired_mcp_sessions<P: LangTmpfsPort + 'static>(
+    state: &RelaySharedState<P>,
+) -> usize {
+    let now = Instant::now();
+    let expired: Vec<(String, Option<String>)> = {
+        let Ok(mut sessions) = state.mcp_sessions.lock() else {
+            return 0;
+        };
+        let to_remove: Vec<String> = sessions
+            .iter()
+            .filter(|(_, entry)| {
+                entry.in_flight_ops == 0
+                    && now.duration_since(entry.last_active) >= state.mcp_session_idle_timeout
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let mut out = Vec::with_capacity(to_remove.len());
+        for sid in to_remove {
+            if let Some(entry) = sessions.remove(&sid) {
+                let subj = entry.subject_slot.lock().ok().and_then(|g| g.clone());
+                out.push((sid, subj));
+            }
+        }
+        out
+    };
+    let count = expired.len();
+    for (sid, subj) in expired {
+        release_session(state, &sid, subj.as_deref());
+    }
+    count
 }
 
 fn deliver_notice_to_mailboxes(
@@ -448,11 +488,13 @@ pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
             let cp_stats = state.checkpoint_worker.as_ref().map(|w| w.stats());
             #[cfg(not(unix))]
             let cp_stats: Option<()> = None;
+            let mcp_session_count = state.mcp_sessions.lock().map(|m| m.len()).unwrap_or(0);
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "ok": true,
                 "mcp_endpoint": state.mcp_endpoint,
                 "mcp_public_url": state.mcp_public_url,
+                "mcp_sessions": mcp_session_count,
                 "presence": snap,
                 "routes": route_count,
                 "in_flight_bytes": cur_inflight,
@@ -635,7 +677,17 @@ pub fn run_product_server<P: LangTmpfsPort + 'static>(
         forward_timeout: cfg.forward_timeout,
         mcp_endpoint: cfg.mcp_endpoint,
         mcp_public_url: cfg.mcp_public_url,
+        mcp_session_idle_timeout: cfg.mcp_session_idle_timeout,
         mcp_sessions: Mutex::new(BTreeMap::new()),
+    });
+
+    // Background idle-session reaper (skips sessions with in_flight_ops > 0).
+    let reaper_state = Arc::clone(&state);
+    let reap_interval = (state.mcp_session_idle_timeout / 2)
+        .clamp(Duration::from_millis(100), Duration::from_secs(1));
+    std::thread::spawn(move || loop {
+        std::thread::sleep(reap_interval);
+        let _ = reap_expired_mcp_sessions(&reaper_state);
     });
 
     let active_conns = Arc::new(AtomicUsize::new(0));

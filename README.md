@@ -59,6 +59,7 @@ cargo build --release --offline --features mla-tmpfs-core
 | `listen_port` | `18100` | 待受ポート（競合時は別ポートへ自動変更せず終了コード 1） |
 | `mcp.url` | `"http://0.0.0.0:18100"` | **案内・表示用**（外部クライアント向け公開案内 URL。実待受は `listen_addr:listen_port` で決定） |
 | `mcp.endpoint` | `"/mcp"` | **実動作反映**（Streamable HTTP MCP の厳密待受パス。不一致パスは `404`） |
+| `mcp.session_idle_timeout_secs` | `300` | **実動作反映**（MCP アイドルセッション期限・秒。`0` は拒否。失効時は Presence・動的経路・通知領域を自動解放し、処理中配送は `in_flight_ops` により保護） |
 | `mla.url` | `"http://0.0.0.0:18000"` | **案内・表示用**（MLA HTTP サービス参照 URL。Relay 処理中一時領域は `LangTmpfs` 契約の `mla.root` を使用し HTTP とは混同しない） |
 | `mla.root` | `"/dev/shm/cosm-relay-mla"` | **実動作反映**（MLA `LangTmpfs` 作業領域パス。未設定は `null`） |
 | `mla.capacity_bytes` | `67108864` | **実動作反映**（MLA `LangTmpfs` 上限容量・bytes） |
@@ -73,6 +74,22 @@ cargo build --release --offline --features mla-tmpfs-core
 | `limits.max_conns` | `256` | 最大同時接続数 |
 | `limits.max_in_flight_bytes` | `67108864` | 配送中データ上限（bytes） |
 | `forward_timeout_ms` | `5000` | 転送先タイムアウト（ms） |
+
+## 起動・停止・LAN 利用手順
+
+- **起動**:
+  ```bash
+  ./target/release/cosm-relay serve --config config/cosm-relay.json
+  ```
+- **LAN 利用者の MCP 接続 URL**:
+  - サーバーの LAN IP を `<LAN_IP>`（例: `192.168.234.7`）として、以下に接続します。
+  - `http://<LAN_IP>:18100/mcp`
+  - セッション開始は必ず `initialize` を使用します（未成立・失効済み `Mcp-Session-Id` からの `tools/call` は `404` で明示拒否されます）。
+  - ブラウザ等の `Origin` ヘッダ付きリクエストは、`localhost` / ループバック / `allow_cidrs` 許可 IP のみ受け入れます（WAN Origin は `403`）。
+- **正常終了・停止**:
+  - 稼働プロセスへ `SIGINT` (`Ctrl+C`) または `SIGTERM` を送信して停止します。
+  - Relay は処理中以外の通信本文を保持しないため安全に停止・再起動できます。
+  - 個別 MCP セッションを明示終了する場合は `DELETE /mcp` に `Mcp-Session-Id` ヘッダを付与します（処理中配送がある間は `409 Conflict`）。
 
 ### 設定変更方法
 

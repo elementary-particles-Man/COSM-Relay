@@ -1,24 +1,28 @@
 //! Streamable HTTP MCP server endpoint (MCP 2025-03-26) for COSM-Relay.
 //!
-//! Runs on the same LAN listener (`0.0.0.0:18100`) as the TCP JSON-RPC 2.0
-//! delivery transport. HTTP requests are routed strictly against the configured
-//! `mcp.endpoint` (default `/mcp`); mismatches return `404 Not Found`.
-//!
-//! All `tools/call` operations dispatch directly into the unified
-//! `transport::dispatch_relay_method` path (single source of truth for
-//! `DeliveryKernel`, `PresenceRegistry`, `RouteEntry`, `MlaStaging`,
-//! `ClearCheckpointWorker`, and `relay/sync`).
+//! Session lifecycle policy (IMPLEMENT-004):
+//! - `initialize` is the only valid path to create an MCP session.
+//! - `tools/call` (and post-init notifications) with missing, unknown, or expired
+//!   `Mcp-Session-Id` are rejected explicitly (`404 Not Found`) without creating a session.
+//! - Active operations increment `in_flight_ops` via RAII `McpOpGuard` so idle
+//!   expiration never tears down an in-flight delivery.
+//! - When an `Origin` header is present, its host must resolve to loopback or an
+//!   address permitted by `LanGate`; disallowed origins receive `403 Forbidden`.
+//! - `DELETE` releases idle sessions cleanly and returns `409 Conflict` if an
+//!   operation is currently in flight.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::gate::LanGate;
 use crate::staging::LangTmpfsPort;
 use crate::transport::{
-    dispatch_relay_method, release_session, RelaySharedState, SubjectSlot, MAX_LINE_BYTES,
+    dispatch_relay_method, release_session, McpSessionEntry, RelaySharedState, SubjectSlot,
+    MAX_LINE_BYTES,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -28,6 +32,33 @@ pub const MAX_MCP_SESSIONS: usize = 1024;
 
 pub fn is_http_prefix(first: &[u8]) -> bool {
     matches!(first.first(), Some(b'P' | b'G' | b'D' | b'O' | b'H'))
+}
+
+fn origin_allowed(origin: &str, gate: &LanGate) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return false;
+    }
+    let after_scheme = match trimmed.split_once("://") {
+        Some((scheme, rest)) if scheme == "http" || scheme == "https" => rest,
+        _ => return false,
+    };
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((ipv6, _)) => ipv6,
+            None => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return gate.allow_peer(ip);
+    }
+    false
 }
 
 fn write_http_response(
@@ -162,36 +193,88 @@ fn tool_name_to_method(name: &str) -> Option<&'static str> {
     }
 }
 
-fn get_or_create_session<P: LangTmpfsPort + 'static>(
+/// RAII guard protecting an active MCP operation from idle expiration.
+struct McpOpGuard<P: LangTmpfsPort + 'static> {
+    state: Arc<RelaySharedState<P>>,
+    session_id: String,
+}
+
+impl<P: LangTmpfsPort + 'static> Drop for McpOpGuard<P> {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.state.mcp_sessions.lock() {
+            if let Some(entry) = sessions.get_mut(&self.session_id) {
+                entry.in_flight_ops = entry.in_flight_ops.saturating_sub(1);
+                entry.last_active = Instant::now();
+            }
+        }
+    }
+}
+
+fn create_session<P: LangTmpfsPort + 'static>(
     state: &Arc<RelaySharedState<P>>,
-    requested_sid: Option<&str>,
-    allow_create: bool,
-) -> Result<(String, SubjectSlot), &'static str> {
+) -> Result<String, &'static str> {
     let mut sessions = state
         .mcp_sessions
         .lock()
         .map_err(|_| "session_lock_failed")?;
-    if let Some(sid) = requested_sid {
-        if let Some(slot) = sessions.get(sid) {
-            return Ok((sid.to_string(), Arc::clone(slot)));
-        }
-        if !allow_create {
-            return Err("session_not_found");
-        }
-    }
-    if !allow_create {
-        return Err("missing_session_id");
-    }
     if sessions.len() >= MAX_MCP_SESSIONS {
         return Err("max_sessions_exceeded");
     }
-    let sid = requested_sid
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| state.next_session_id("mcp"));
-    let slot = SubjectSlot::default();
-    sessions.insert(sid.clone(), Arc::clone(&slot));
-    Ok((sid, slot))
+    let sid = state.next_session_id("mcp");
+    sessions.insert(
+        sid.clone(),
+        McpSessionEntry {
+            subject_slot: SubjectSlot::default(),
+            last_active: Instant::now(),
+            in_flight_ops: 0,
+        },
+    );
+    Ok(sid)
+}
+
+fn acquire_session_op<P: LangTmpfsPort + 'static>(
+    state: &Arc<RelaySharedState<P>>,
+    sid: Option<&str>,
+) -> Result<(String, SubjectSlot, McpOpGuard<P>), &'static str> {
+    let Some(sid) = sid else {
+        return Err("missing_mcp_session_id");
+    };
+    let mut sessions = state
+        .mcp_sessions
+        .lock()
+        .map_err(|_| "session_lock_failed")?;
+    let Some(entry) = sessions.get_mut(sid) else {
+        return Err("session_not_found_or_expired");
+    };
+    entry.last_active = Instant::now();
+    entry.in_flight_ops = entry.in_flight_ops.saturating_add(1);
+    let slot = Arc::clone(&entry.subject_slot);
+    Ok((
+        sid.to_string(),
+        slot,
+        McpOpGuard {
+            state: Arc::clone(state),
+            session_id: sid.to_string(),
+        },
+    ))
+}
+
+fn touch_session<P: LangTmpfsPort + 'static>(
+    state: &Arc<RelaySharedState<P>>,
+    sid: Option<&str>,
+) -> Result<(), &'static str> {
+    let Some(sid) = sid else {
+        return Err("missing_mcp_session_id");
+    };
+    let mut sessions = state
+        .mcp_sessions
+        .lock()
+        .map_err(|_| "session_lock_failed")?;
+    let Some(entry) = sessions.get_mut(sid) else {
+        return Err("session_not_found_or_expired");
+    };
+    entry.last_active = Instant::now();
+    Ok(())
 }
 
 pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
@@ -218,7 +301,14 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
-        write_http_response(&mut stream, "400 Bad Request", Some("text/plain"), None, &[], b"bad request line\n");
+        write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            Some("text/plain"),
+            None,
+            &[],
+            b"bad request line\n",
+        );
         return;
     }
     let http_method = parts[0];
@@ -229,6 +319,7 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
     let mut header_bytes = req_line.len();
     let mut content_length: usize = 0;
     let mut session_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
     let mut header_count: usize = 0;
 
     loop {
@@ -239,13 +330,27 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
             .read_line(&mut hline)
         {
             Ok(0) | Err(_) => {
-                write_http_response(&mut stream, "400 Bad Request", Some("text/plain"), None, &[], b"incomplete headers\n");
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    Some("text/plain"),
+                    None,
+                    &[],
+                    b"incomplete headers\n",
+                );
                 return;
             }
             Ok(n) => {
                 header_bytes += n;
                 if header_bytes >= MAX_HTTP_HEADER_BYTES {
-                    write_http_response(&mut stream, "431 Request Header Fields Too Large", None, None, &[], b"");
+                    write_http_response(
+                        &mut stream,
+                        "431 Request Header Fields Too Large",
+                        None,
+                        None,
+                        &[],
+                        b"",
+                    );
                     return;
                 }
             }
@@ -255,7 +360,14 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
         }
         header_count += 1;
         if header_count > MAX_HTTP_HEADERS {
-            write_http_response(&mut stream, "431 Request Header Fields Too Large", None, None, &[], b"");
+            write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                None,
+                None,
+                &[],
+                b"",
+            );
             return;
         }
         if let Some((k, v)) = hline.split_once(':') {
@@ -265,7 +377,14 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                 "content-length" => match val.parse::<usize>() {
                     Ok(len) if len <= MAX_LINE_BYTES => content_length = len,
                     Ok(_) => {
-                        write_http_response(&mut stream, "413 Payload Too Large", None, None, &[], b"");
+                        write_http_response(
+                            &mut stream,
+                            "413 Payload Too Large",
+                            None,
+                            None,
+                            &[],
+                            b"",
+                        );
                         return;
                     }
                     Err(_) => {
@@ -275,6 +394,9 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                 },
                 "mcp-session-id" if !val.is_empty() && val.len() <= 128 => {
                     session_header = Some(val.to_string());
+                }
+                "origin" => {
+                    origin_header = Some(val.to_string());
                 }
                 _ => {}
             }
@@ -289,9 +411,28 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
             Some("application/json"),
             None,
             &[],
-            format!("{{\"error\":\"endpoint_not_found\",\"expected\":\"{}\"}}\n", state.mcp_endpoint).as_bytes(),
+            format!(
+                "{{\"error\":\"endpoint_not_found\",\"expected\":\"{}\"}}\n",
+                state.mcp_endpoint
+            )
+            .as_bytes(),
         );
         return;
+    }
+
+    // 4. Origin validation (MCP Streamable HTTP DNS rebinding protection)
+    if let Some(ref origin) = origin_header {
+        if !origin_allowed(origin, &state.gate) {
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                Some("application/json"),
+                None,
+                &[],
+                b"{\"error\":\"origin_not_allowed\"}\n",
+            );
+            return;
+        }
     }
 
     match http_method {
@@ -306,7 +447,6 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
             );
         }
         "GET" | "HEAD" => {
-            // Streamable HTTP allows returning 405 when SSE stream is not offered.
             write_http_response(
                 &mut stream,
                 "405 Method Not Allowed",
@@ -317,16 +457,7 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
             );
         }
         "DELETE" => {
-            if let Some(ref sid) = session_header {
-                let subj_opt = state
-                    .mcp_sessions
-                    .lock()
-                    .ok()
-                    .and_then(|mut m| m.remove(sid))
-                    .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
-                release_session(&state, sid, subj_opt.as_deref());
-                write_http_response(&mut stream, "200 OK", Some("application/json"), None, &[], b"{\"ok\":true}\n");
-            } else {
+            let Some(ref sid) = session_header else {
                 write_http_response(
                     &mut stream,
                     "400 Bad Request",
@@ -335,6 +466,52 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                     &[],
                     b"{\"error\":\"missing_mcp_session_id\"}\n",
                 );
+                return;
+            };
+            let removed = {
+                let Ok(mut sessions) = state.mcp_sessions.lock() else {
+                    write_http_response(&mut stream, "500 Internal Server Error", None, None, &[], b"");
+                    return;
+                };
+                match sessions.get(sid) {
+                    None => Err("session_not_found"),
+                    Some(entry) if entry.in_flight_ops > 0 => Err("session_busy"),
+                    Some(_) => Ok(sessions.remove(sid).unwrap()),
+                }
+            };
+            match removed {
+                Ok(entry) => {
+                    let subj_opt = entry.subject_slot.lock().ok().and_then(|g| g.clone());
+                    release_session(&state, sid, subj_opt.as_deref());
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        Some("application/json"),
+                        None,
+                        &[],
+                        b"{\"ok\":true}\n",
+                    );
+                }
+                Err("session_busy") => {
+                    write_http_response(
+                        &mut stream,
+                        "409 Conflict",
+                        Some("application/json"),
+                        None,
+                        &[],
+                        b"{\"error\":\"session_has_in_flight_ops\"}\n",
+                    );
+                }
+                Err(_) => {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        Some("application/json"),
+                        None,
+                        &[],
+                        b"{\"error\":\"session_not_found_or_expired\"}\n",
+                    );
+                }
             }
         }
         "POST" => {
@@ -359,19 +536,18 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
 
             match method {
                 "initialize" => {
-                    let (sid, _slot) =
-                        match get_or_create_session(&state, session_header.as_deref(), true) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let err = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id.unwrap_or(Value::Null),
-                                    "error": { "code": -32000, "message": e }
-                                });
-                                write_jsonrpc_http(&mut stream, "503 Service Unavailable", None, &err);
-                                return;
-                            }
-                        };
+                    let sid = match create_session(&state) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap_or(Value::Null),
+                                "error": { "code": -32000, "message": e }
+                            });
+                            write_jsonrpc_http(&mut stream, "503 Service Unavailable", None, &err);
+                            return;
+                        }
+                    };
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(Value::Null),
@@ -393,12 +569,57 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                     write_jsonrpc_http(&mut stream, "200 OK", Some(&sid), &resp);
                 }
                 "notifications/initialized" => {
-                    write_http_response(&mut stream, "202 Accepted", None, session_header.as_deref(), &[], b"");
+                    if let Err(e) = touch_session(&state, session_header.as_deref()) {
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32001, "message": e }
+                        });
+                        write_jsonrpc_http(&mut stream, "404 Not Found", None, &err);
+                        return;
+                    }
+                    write_http_response(
+                        &mut stream,
+                        "202 Accepted",
+                        None,
+                        session_header.as_deref(),
+                        &[],
+                        b"",
+                    );
                 }
                 m if m.starts_with("notifications/") && id.is_none() => {
-                    write_http_response(&mut stream, "202 Accepted", None, session_header.as_deref(), &[], b"");
+                    if session_header.is_some()
+                        && touch_session(&state, session_header.as_deref()).is_err()
+                    {
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32001, "message": "session_not_found_or_expired" }
+                        });
+                        write_jsonrpc_http(&mut stream, "404 Not Found", None, &err);
+                        return;
+                    }
+                    write_http_response(
+                        &mut stream,
+                        "202 Accepted",
+                        None,
+                        session_header.as_deref(),
+                        &[],
+                        b"",
+                    );
                 }
                 "ping" => {
+                    if session_header.is_some() {
+                        if let Err(e) = touch_session(&state, session_header.as_deref()) {
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap_or(Value::Null),
+                                "error": { "code": -32001, "message": e }
+                            });
+                            write_jsonrpc_http(&mut stream, "404 Not Found", None, &err);
+                            return;
+                        }
+                    }
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(Value::Null),
@@ -407,6 +628,15 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                     write_jsonrpc_http(&mut stream, "200 OK", session_header.as_deref(), &resp);
                 }
                 "tools/list" => {
+                    if let Err(e) = touch_session(&state, session_header.as_deref()) {
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap_or(Value::Null),
+                            "error": { "code": -32001, "message": e }
+                        });
+                        write_jsonrpc_http(&mut stream, "404 Not Found", None, &err);
+                        return;
+                    }
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(Value::Null),
@@ -426,22 +656,20 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                         write_jsonrpc_http(&mut stream, "200 OK", session_header.as_deref(), &err);
                         return;
                     };
-                    let (sid, subj_slot) = match get_or_create_session(
-                        &state,
-                        session_header.as_deref(),
-                        true,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let err = json!({
-                                "jsonrpc": "2.0",
-                                "id": id.unwrap_or(Value::Null),
-                                "error": { "code": -32000, "message": e }
-                            });
-                            write_jsonrpc_http(&mut stream, "400 Bad Request", None, &err);
-                            return;
-                        }
-                    };
+                    // Strictly require an initialized, live session (never auto-create).
+                    let (sid, subj_slot, _op_guard) =
+                        match acquire_session_op(&state, session_header.as_deref()) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let err = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap_or(Value::Null),
+                                    "error": { "code": -32001, "message": e }
+                                });
+                                write_jsonrpc_http(&mut stream, "404 Not Found", None, &err);
+                                return;
+                            }
+                        };
                     let inner = dispatch_relay_method(&state, &sid, &subj_slot, relay_method, &args);
                     let is_err = !inner.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                     let text = serde_json::to_string(&inner).unwrap_or_else(|_| "{}".into());

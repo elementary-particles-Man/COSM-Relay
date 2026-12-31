@@ -29,12 +29,19 @@ pub const DEFAULT_MAX_CONNS: usize = 256;
 pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 67_108_864;
 pub const DEFAULT_FORWARD_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_CLEAR_QUEUE_CAPACITY: usize = 1024;
+pub const DEFAULT_MCP_SESSION_IDLE_TIMEOUT_SECS: u64 = 300;
+
+fn default_mcp_session_idle_timeout_secs() -> u64 {
+    DEFAULT_MCP_SESSION_IDLE_TIMEOUT_SECS
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
     pub url: String,
     pub endpoint: String,
+    #[serde(default = "default_mcp_session_idle_timeout_secs")]
+    pub session_idle_timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +111,7 @@ impl RelayConfig {
             mcp: McpConfig {
                 url: format!("http://{}:{}", DEFAULT_LISTEN_ADDR, DEFAULT_MCP_PORT),
                 endpoint: "/mcp".into(),
+                session_idle_timeout_secs: DEFAULT_MCP_SESSION_IDLE_TIMEOUT_SECS,
             },
             mla: MlaConfig {
                 url: format!("http://{}:{}", DEFAULT_LISTEN_ADDR, DEFAULT_MLA_PORT),
@@ -163,6 +171,9 @@ impl RelayConfig {
             return Err(
                 "invalid mcp config: url must be non-empty and endpoint must start with '/'".into(),
             );
+        }
+        if self.mcp.session_idle_timeout_secs == 0 {
+            return Err("invalid mcp.session_idle_timeout_secs: must be > 0".into());
         }
         if self.mla.url.trim().is_empty() {
             return Err("invalid mla config: url must be non-empty".into());

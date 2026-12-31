@@ -4,7 +4,8 @@
   "listen_port": 18100,
   "mcp": {
     "url": "http://0.0.0.0:18100",
-    "endpoint": "/mcp"
+    "endpoint": "/mcp",
+    "session_idle_timeout_secs": 300
   },
   "mla": {
     "url": "http://0.0.0.0:18000",

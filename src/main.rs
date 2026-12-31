@@ -150,10 +150,11 @@ fn main() {
             });
 
             eprintln!(
-                "cosm-relay starting: profile={} listen={} mcp_endpoint={} mla_root={:?} clear_configured={} [info-only: mcp_url={}{} mla_url={}]",
+                "cosm-relay starting: profile={} listen={} mcp_endpoint={} mcp_session_idle_timeout_secs={} mla_root={:?} clear_configured={} [info-only: mcp_url={}{} mla_url={}]",
                 cfg.profile,
                 listen_addr,
                 cfg.mcp.endpoint,
+                cfg.mcp.session_idle_timeout_secs,
                 cfg.mla.root,
                 cfg.clear.socket.is_some(),
                 cfg.mcp.url,
@@ -196,6 +197,7 @@ fn main() {
                 forward_timeout: Duration::from_millis(cfg.forward_timeout_ms),
                 mcp_endpoint: cfg.mcp.endpoint.clone(),
                 mcp_public_url: format!("{}{}", cfg.mcp.url, cfg.mcp.endpoint),
+                mcp_session_idle_timeout: Duration::from_secs(cfg.mcp.session_idle_timeout_secs),
             };
 
             #[cfg(feature = "mla-tmpfs-core")]
