@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeliveryOutcome {
     Delivered,
+    /// Queued in MLA tmpfs for pull-based MCP recipient; NOT yet received-confirmed.
+    Accepted,
     NotDelivered,
     Unknown,
 }
@@ -188,6 +190,7 @@ impl DeliveryKernel {
         self.in_flight_bytes = self.in_flight_bytes.saturating_sub(frame.len());
         match outcome {
             DeliveryOutcome::Delivered => self.delivered_count += 1,
+            DeliveryOutcome::Accepted => {}
             DeliveryOutcome::NotDelivered => self.not_delivered_count += 1,
             DeliveryOutcome::Unknown => self.unknown_count += 1,
         }

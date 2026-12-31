@@ -81,6 +81,14 @@ cargo build --release --offline --features mla-tmpfs-core
 - **ヘルスチェック (`GET`/`HEAD /health`, `/healthz`)**:
   - 認証不要・読取専用で生存状態、バージョン（`CARGO_PKG_VERSION`）、`relay_instance_id`、`mcp_endpoint`、LangP 正本定数（`cosm_langp`）および各機能有効状態を返します。
   - **注意**: Health 応答は生存・構成・通信仕様の通知であり、外部サービスの到達性保証ではありません（`reachability_note: "liveness_and_spec_only"`）。
+- **標準接続手順（点呼・入退室・双方向会話）**:
+  1. MCP クライアントは `initialize` でセッションを開始し、`relay_register`（`subject_id`, `nickname?`, `endpoint?`）で入室します。TCP 受信 `endpoint` を持たない MCP 主体も `deliverable: true`（MLA Lang専用 tmpfs 経由の `relay_recv` 取得）として扱われます。
+  2. `relay_register` 成功時に現在の参加主体一覧（`members`: `subject_id`, `nickname`, `verified`, `deliverable`）が返されます。再接続時や任意の時点では `relay_roster` で点呼（一覧再取得）が可能です。
+  3. 他主体の入室・正常退室・異常切断（セッション失効）は `relay_poll_notices` で通知を受け取れます。
+  4. TCP 主体・MCP 主体の双方へ `relay_deliver` で LangP フレームを送信できます。
+     - TCP 配送成功: `outcome: "Delivered"`, `delivery_stage: "delivered_tcp"`, `received_confirmed: true`
+     - MCP pull 受付: `outcome: "Accepted"`, `delivery_stage: "queued_for_mcp_pull"`, `received_confirmed: false`（本文は MLA tmpfs に一時格納）
+  5. MCP 主体は `relay_recv` で待機中フレームを取得し、受信確認（`received_confirmed: true`）とともに tmpfs 領域を即座に解放します。
 - **起動**:
   ```bash
   ./target/release/cosm-relay serve --config config/cosm-relay.json

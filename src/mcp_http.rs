@@ -136,10 +136,28 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "relay_poll_notices",
-                "description": "Retrieve pending volatile notices (e.g. duplicate nickname notices) for this session's subject.",
+                "description": "Retrieve pending volatile notices (duplicate nickname, join, leave, expire) for this session's subject.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
+                }
+            },
+            {
+                "name": "relay_roster",
+                "description": "Roll-call: list all currently connected subjects with subject_id, nickname, verified, and deliverable status (TCP and MCP-pull treated uniformly).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "relay_recv",
+                "description": "Pull queued LangP frames addressed to this MCP session's registered subject from MLA tmpfs and release their staging areas.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "max_items": { "type": "integer", "minimum": 1, "maximum": 32 }
+                    }
                 }
             },
             {
@@ -272,6 +290,8 @@ fn tool_name_to_dispatch(name: &str) -> Option<ToolDispatch> {
         "relay_register" => Some(ToolDispatch::Relay("relay/register")),
         "relay_nickname" => Some(ToolDispatch::Relay("relay/nickname")),
         "relay_poll_notices" => Some(ToolDispatch::Relay("relay/poll_notices")),
+        "relay_roster" => Some(ToolDispatch::Relay("relay/roster")),
+        "relay_recv" => Some(ToolDispatch::Relay("relay/recv")),
         "relay_deliver" => Some(ToolDispatch::Relay("relay/deliver")),
         "relay_sync" => Some(ToolDispatch::Relay("relay/sync")),
         "relay_status" => Some(ToolDispatch::Relay("relay/status")),

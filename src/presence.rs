@@ -42,6 +42,16 @@ pub struct PresenceSnapshot {
     pub connection_count: usize,
 }
 
+/// Public roster entry returned by roll-call (`relay/roster` and `relay/register`).
+/// TCP-routed and MCP-pull subjects are presented uniformly via `deliverable: true`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceMemberView {
+    pub subject_id: String,
+    pub nickname: String,
+    pub verified: bool,
+    pub deliverable: bool,
+}
+
 pub struct PresenceRegistry {
     sessions: BTreeMap<String, SessionEntry>,
 }
@@ -158,6 +168,75 @@ impl PresenceRegistry {
         self.sessions
             .get(session_id)
             .is_some_and(|s| s.verified)
+    }
+
+    pub fn subject_id_of(&self, session_id: &str) -> Option<String> {
+        self.sessions.get(session_id).map(|s| s.subject_id.clone())
+    }
+
+    pub fn has_subject(&self, subject_id: &str) -> bool {
+        self.sessions.values().any(|s| s.subject_id == subject_id)
+    }
+
+    /// Build a deduplicated roster view of all currently connected subjects.
+    pub fn list_members<F>(&self, is_deliverable: F) -> Vec<PresenceMemberView>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut by_subject: BTreeMap<String, PresenceMemberView> = BTreeMap::new();
+        for s in self.sessions.values() {
+            let nick = Self::resolve_nickname(s);
+            let entry = by_subject
+                .entry(s.subject_id.clone())
+                .or_insert_with(|| PresenceMemberView {
+                    subject_id: Self::sanitize_display(&s.subject_id),
+                    nickname: nick.clone(),
+                    verified: s.verified,
+                    deliverable: is_deliverable(&s.subject_id),
+                });
+            if s.verified {
+                entry.verified = true;
+            }
+            if is_deliverable(&s.subject_id) {
+                entry.deliverable = true;
+            }
+        }
+        by_subject.into_values().collect()
+    }
+
+    /// Generate lifecycle notifications (`joined` / `left` / `expired`) to all other subjects.
+    pub fn lifecycle_notices(
+        &self,
+        actor_subject_id: &str,
+        actor_nickname: &str,
+        event: &str,
+    ) -> Vec<PresenceNotification> {
+        let label = match event {
+            "joined" => "入室",
+            "left" => "退室",
+            "expired" => "失効",
+            _ => event,
+        };
+        let msg = format!(
+            "{}: {} ({})",
+            label,
+            Self::sanitize_display(actor_nickname),
+            Self::sanitize_display(actor_subject_id)
+        );
+        let recipients: BTreeSet<String> = self
+            .sessions
+            .values()
+            .map(|s| s.subject_id.clone())
+            .filter(|id| id != actor_subject_id)
+            .collect();
+        recipients
+            .into_iter()
+            .map(|target_subject_id| PresenceNotification {
+                target_subject_id,
+                nickname: Self::sanitize_display(actor_nickname),
+                message: msg.clone(),
+            })
+            .collect()
     }
 
     /// Disconnect and immediately release the session state.
