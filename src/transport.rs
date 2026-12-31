@@ -1,15 +1,10 @@
-//! P3: COSM-Relay JSON-RPC 2.0 / TCP bidirectional transport adapter.
+//! P3: COSM-Relay unified transport layer:
+//! - Streamable HTTP MCP endpoint (routed strictly via configured `mcp.endpoint`)
+//! - JSON-RPC 2.0 / TCP bidirectional transport adapter (backward-compatible)
 //!
-//! IMPLEMENT-003:
-//! - Uses `DeliveryKernel::deliver_once` directly (single source of truth).
-//! - Distinguishes admin-configured static routes from session-owned dynamic routes.
-//! - Applies `LanGate::allow_peer` to dynamic route endpoints as well.
-//! - Prevents overwriting static routes or other sessions' dynamic routes.
-//! - Delivers duplicate-nickname notices to each affected subject's own mailbox
-//!   (`pending_notices`), retrievable via `relay/poll_notices` / `relay/status`.
-//! - Connects `relay/sync` for reconnect recognition reconciliation without auto-resend.
-//! - Enforces `MAX_LINE_BYTES` on response reads as well as request reads.
-//! - Boot-unique `tx_id` prevents collisions with leftover MLA entries across restarts.
+//! Both protocols share `RelaySharedState` and `dispatch_relay_method` directly
+//! (single source of truth for `DeliveryKernel`, `PresenceRegistry`,
+//! `RouteEntry`, `mailboxes`, `MlaStaging`, `ClearCheckpointWorker`, and `relay/sync`).
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::checkpoint::{CheckpointNotice, ClearCheckpointWorker};
 use crate::core::{validate_langp_frame, DeliveryKernel, DeliveryOutcome, Direction};
 use crate::gate::{LanGate, SubjectIdentity};
+use crate::mcp_http::{handle_mcp_http_connection, is_http_prefix};
 use crate::presence::{PresenceNotification, PresenceRegistry};
 use crate::runtime::MAX_TRACKED_CONVS;
 use crate::staging::{LangTmpfsPort, MlaStaging};
@@ -68,10 +64,42 @@ pub struct DeliveryReply {
 }
 
 #[derive(Clone, Debug)]
-struct RouteEntry {
+pub(crate) struct RouteEntry {
     addr: SocketAddr,
     owner_session: Option<String>,
     is_static: bool,
+}
+
+pub(crate) type SubjectSlot = Arc<Mutex<Option<String>>>;
+
+pub struct RelaySharedState<P: LangTmpfsPort + 'static> {
+    pub(crate) presence: Mutex<PresenceRegistry>,
+    pub(crate) routes: Mutex<BTreeMap<String, RouteEntry>>,
+    pub(crate) mailboxes: Mutex<BTreeMap<String, Vec<PresenceNotification>>>,
+    pub(crate) last_seq: Mutex<BTreeMap<(String, String), u64>>,
+    pub(crate) kernel: Mutex<DeliveryKernel>,
+    pub(crate) gate: Arc<LanGate>,
+    pub(crate) tx_gen: AtomicU64,
+    pub(crate) session_gen: AtomicU64,
+    pub(crate) boot_epoch: u64,
+    pub(crate) staging: Option<Arc<MlaStaging<P>>>,
+    #[cfg(unix)]
+    pub(crate) checkpoint_worker: Option<Arc<ClearCheckpointWorker>>,
+    pub(crate) forward_timeout: Duration,
+    pub(crate) mcp_endpoint: String,
+    pub(crate) mcp_public_url: String,
+    pub(crate) mcp_sessions: Mutex<BTreeMap<String, SubjectSlot>>,
+}
+
+impl<P: LangTmpfsPort + 'static> RelaySharedState<P> {
+    pub(crate) fn next_session_id(&self, prefix: &str) -> String {
+        format!(
+            "{}-{:x}-{}",
+            prefix,
+            self.boot_epoch,
+            self.session_gen.fetch_add(1, Ordering::SeqCst)
+        )
+    }
 }
 
 pub fn encode_b64(data: &[u8]) -> String {
@@ -98,44 +126,42 @@ pub fn encode_b64(data: &[u8]) -> String {
 }
 
 pub fn decode_b64(input: &str) -> Result<Vec<u8>, &'static str> {
-    let mut vals = Vec::with_capacity(input.len());
-    for &c in input.as_bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            b'\r' | b'\n' | b' ' => continue,
-            _ => return Err("invalid_base64_char"),
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        let n = chunk.len();
-        if n < 2 {
-            return Err("invalid_base64_length");
+    fn val(b: u8) -> Result<u8, &'static str> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid_base64_char"),
         }
-        let v0 = chunk[0];
-        let v1 = chunk[1];
-        out.push((v0 << 2) | (v1 >> 4));
-        if n > 2 {
-            let v2 = chunk[2];
-            out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-            if n > 3 {
-                let v3 = chunk[3];
-                out.push(((v2 & 0x03) << 6) | v3);
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid_base64_length");
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push(((b & 0x0f) << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push(((c & 0x03) << 6) | d);
             }
         }
     }
     Ok(out)
 }
 
-/// Forward one opaque LangP frame over TCP with bounded response read buffer.
 pub fn send_frame_tcp(
-    addr: SocketAddr,
+    dest: SocketAddr,
     conv: &str,
     msg: &str,
     from: &str,
@@ -143,7 +169,7 @@ pub fn send_frame_tcp(
     frame: &[u8],
     timeout: Duration,
 ) -> DeliveryOutcome {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&dest, timeout) else {
         return DeliveryOutcome::NotDelivered;
     };
     let _ = stream.set_read_timeout(Some(timeout));
@@ -184,30 +210,35 @@ pub fn send_frame_tcp(
     }
 }
 
-/// RAII guard: releases presence, dynamic routes owned by this session, and notice mailbox.
-struct SessionGuard {
-    presence: Arc<Mutex<PresenceRegistry>>,
-    routes: Arc<Mutex<BTreeMap<String, RouteEntry>>>,
-    notices: Arc<Mutex<BTreeMap<String, Vec<PresenceNotification>>>>,
+pub(crate) fn release_session<P: LangTmpfsPort + 'static>(
+    state: &RelaySharedState<P>,
+    session_id: &str,
+    subject_id: Option<&str>,
+) {
+    if let Ok(mut p) = state.presence.lock() {
+        p.disconnect(session_id);
+    }
+    if let Ok(mut rm) = state.routes.lock() {
+        rm.retain(|_, entry| entry.owner_session.as_deref() != Some(session_id));
+    }
+    if let Some(subj) = subject_id {
+        if let Ok(mut nb) = state.mailboxes.lock() {
+            nb.remove(subj);
+        }
+    }
+}
+
+/// RAII guard for TCP sessions: releases presence, dynamic routes, and notice mailbox.
+struct SessionGuard<P: LangTmpfsPort + 'static> {
+    state: Arc<RelaySharedState<P>>,
     session_id: String,
     subject_id: Arc<Mutex<Option<String>>>,
 }
 
-impl Drop for SessionGuard {
+impl<P: LangTmpfsPort + 'static> Drop for SessionGuard<P> {
     fn drop(&mut self) {
-        if let Ok(mut p) = self.presence.lock() {
-            p.disconnect(&self.session_id);
-        }
-        if let Ok(mut rm) = self.routes.lock() {
-            rm.retain(|_, entry| entry.owner_session.as_deref() != Some(self.session_id.as_str()));
-        }
-        if let Ok(subj_opt) = self.subject_id.lock() {
-            if let Some(ref subj) = *subj_opt {
-                if let Ok(mut nb) = self.notices.lock() {
-                    nb.remove(subj);
-                }
-            }
-        }
+        let subj = self.subject_id.lock().ok().and_then(|g| g.clone());
+        release_session(&self.state, &self.session_id, subj.as_deref());
     }
 }
 
@@ -218,10 +249,12 @@ pub struct ProductServerConfig {
     pub max_conns: usize,
     pub max_in_flight_bytes: usize,
     pub forward_timeout: Duration,
+    pub mcp_endpoint: String,
+    pub mcp_public_url: String,
 }
 
 fn deliver_notice_to_mailboxes(
-    mailboxes: &Arc<Mutex<BTreeMap<String, Vec<PresenceNotification>>>>,
+    mailboxes: &Mutex<BTreeMap<String, Vec<PresenceNotification>>>,
     notices: &[PresenceNotification],
 ) {
     if notices.is_empty() {
@@ -237,6 +270,321 @@ fn deliver_notice_to_mailboxes(
     }
 }
 
+/// Single unified product dispatcher shared by both TCP JSON-RPC 2.0 and
+/// Streamable HTTP MCP `tools/call`.
+pub(crate) fn dispatch_relay_method<P: LangTmpfsPort + 'static>(
+    state: &Arc<RelaySharedState<P>>,
+    session_id: &str,
+    subj_slot: &Arc<Mutex<Option<String>>>,
+    method: &str,
+    params: &serde_json::Value,
+) -> serde_json::Value {
+    match method {
+        "relay/register" => {
+            let subj = params
+                .get("subject_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if subj.is_empty() {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"missing_subject_id"});
+            }
+            let mut route_err: Option<&'static str> = None;
+            if let Some(ep) = params.get("endpoint").and_then(|v| v.as_str()) {
+                match ep.parse::<SocketAddr>() {
+                    Ok(addr) => {
+                        if !state.gate.allow_peer(addr.ip()) {
+                            route_err = Some("route_gate_denied");
+                        } else if let Ok(mut rm) = state.routes.lock() {
+                            if let Some(existing) = rm.get(&subj) {
+                                if existing.is_static
+                                    || existing.owner_session.as_deref() != Some(session_id)
+                                {
+                                    route_err = Some("route_conflict");
+                                } else {
+                                    rm.insert(
+                                        subj.clone(),
+                                        RouteEntry {
+                                            addr,
+                                            owner_session: Some(session_id.to_string()),
+                                            is_static: false,
+                                        },
+                                    );
+                                }
+                            } else if rm.len() < MAX_TRACKED_ROUTES {
+                                rm.insert(
+                                    subj.clone(),
+                                    RouteEntry {
+                                        addr,
+                                        owner_session: Some(session_id.to_string()),
+                                        is_static: false,
+                                    },
+                                );
+                            } else {
+                                route_err = Some("route_table_full");
+                            }
+                        }
+                    }
+                    Err(_) => route_err = Some("invalid_endpoint"),
+                }
+            }
+            if let Some(err) = route_err {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"error":err});
+            }
+            let nick = params
+                .get("nickname")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let op_label = params
+                .get("operator_label")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if let Ok(mut sl) = subj_slot.lock() {
+                *sl = Some(subj.clone());
+            }
+            let identity = SubjectIdentity::SelfDeclared(subj);
+            let (notices, eff_nick, snap) = state
+                .presence
+                .lock()
+                .map(|mut p| {
+                    let n = p.connect(session_id.to_string(), &identity, nick, op_label);
+                    let en = p.effective_nickname(session_id);
+                    let s = p.snapshot();
+                    (n, en, s)
+                })
+                .unwrap_or_default();
+            deliver_notice_to_mailboxes(&state.mailboxes, &notices);
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "ok": true,
+                "session_id": session_id,
+                "verified": false,
+                "nickname": eff_nick,
+                "notices": notices,
+                "presence": snap,
+            })
+        }
+        "relay/nickname" => {
+            let nick = params
+                .get("nickname")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let (notices, eff_nick) = state
+                .presence
+                .lock()
+                .map(|mut p| {
+                    let n = p.update_nickname(session_id, nick, None);
+                    let en = p.effective_nickname(session_id);
+                    (n, en)
+                })
+                .unwrap_or_default();
+            deliver_notice_to_mailboxes(&state.mailboxes, &notices);
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "ok": true,
+                "nickname": eff_nick,
+                "notices": notices,
+            })
+        }
+        "relay/poll_notices" => {
+            let subj_opt = subj_slot.lock().ok().and_then(|g| g.clone());
+            let my_notices = subj_opt
+                .and_then(|s| state.mailboxes.lock().ok().and_then(|mut mb| mb.remove(&s)))
+                .unwrap_or_default();
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "ok": true,
+                "notices": my_notices,
+            })
+        }
+        "relay/sync" => {
+            let dest = params.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            let conv = params.get("conv").and_then(|v| v.as_str()).unwrap_or("");
+            let peer_known = params
+                .get("peer_known_seq")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let remembered = state
+                .last_seq
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&(dest.to_string(), conv.to_string())).copied());
+            let suggested = match remembered {
+                Some(r) => peer_known.min(r).saturating_add(1),
+                None => peer_known.saturating_add(1),
+            };
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "ok": true,
+                "conv": conv,
+                "peer_known_seq": peer_known,
+                "relay_remembered_seq": remembered,
+                "suggested_resume_seq": suggested,
+                "auto_resend": false,
+            })
+        }
+        "relay/status" => {
+            let snap = state
+                .presence
+                .lock()
+                .map(|p| p.snapshot())
+                .unwrap_or_default();
+            let cur_inflight = state
+                .kernel
+                .lock()
+                .map(|k| k.in_flight_bytes())
+                .unwrap_or(0);
+            let route_count = state.routes.lock().map(|r| r.len()).unwrap_or(0);
+            let mla_status = state.staging.as_ref().map(|s| {
+                let st = s.status();
+                serde_json::json!({
+                    "capacity_bytes": st.capacity_bytes,
+                    "used_bytes": st.used_bytes,
+                    "allocation_count": st.allocation_count,
+                    "is_tmpfs": st.is_tmpfs,
+                })
+            });
+            #[cfg(unix)]
+            let cp_stats = state.checkpoint_worker.as_ref().map(|w| w.stats());
+            #[cfg(not(unix))]
+            let cp_stats: Option<()> = None;
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "ok": true,
+                "mcp_endpoint": state.mcp_endpoint,
+                "mcp_public_url": state.mcp_public_url,
+                "presence": snap,
+                "routes": route_count,
+                "in_flight_bytes": cur_inflight,
+                "mla": mla_status,
+                "checkpoint": cp_stats,
+            })
+        }
+        "relay/deliver" => {
+            let Ok(dparams) = serde_json::from_value::<DeliveryParams>(params.clone()) else {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"outcome":"NotDelivered","error":"bad_params"});
+            };
+            let Ok(frame) = decode_b64(&dparams.frame_base64) else {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"outcome":"NotDelivered","error":"bad_base64"});
+            };
+            if validate_langp_frame(&frame).is_err() {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"outcome":"NotDelivered","error":"invalid_langp_frame"});
+            }
+            let dest_addr = state
+                .routes
+                .lock()
+                .ok()
+                .and_then(|rm| rm.get(&dparams.to).map(|e| e.addr));
+            let Some(target_addr) = dest_addr else {
+                return serde_json::to_value(DeliveryReply {
+                    jsonrpc: "2.0".into(),
+                    ok: false,
+                    outcome: DeliveryOutcome::NotDelivered,
+                    frame_len: frame.len(),
+                    seq: 0,
+                    error: Some("unknown_destination".into()),
+                    staging_release_error: None,
+                    checkpoint_state: None,
+                })
+                .unwrap();
+            };
+
+            let tx_id = format!(
+                "tx-{:x}-{}",
+                state.boot_epoch,
+                state.tx_gen.fetch_add(1, Ordering::SeqCst)
+            );
+            if let Some(ref mla) = state.staging {
+                if let Err(err) = mla.stage_tx(&tx_id, &frame) {
+                    return serde_json::to_value(DeliveryReply {
+                        jsonrpc: "2.0".into(),
+                        ok: false,
+                        outcome: DeliveryOutcome::NotDelivered,
+                        frame_len: frame.len(),
+                        seq: 0,
+                        error: Some(format!("mla_stage_error:{:?}", err)),
+                        staging_release_error: None,
+                        checkpoint_state: None,
+                    })
+                    .unwrap();
+                }
+            }
+
+            let fwd_timeout = state.forward_timeout;
+            let deliver_res = {
+                let mut k = DeliveryKernel::new(usize::MAX);
+                k.deliver_once(
+                    &dparams.conv,
+                    &dparams.msg,
+                    &dparams.from,
+                    &dparams.to,
+                    &frame,
+                    |_to, f| {
+                        send_frame_tcp(
+                            target_addr,
+                            &dparams.conv,
+                            &dparams.msg,
+                            &dparams.from,
+                            &dparams.to,
+                            f,
+                            fwd_timeout,
+                        )
+                    },
+                )
+            };
+
+            let release_err = state
+                .staging
+                .as_ref()
+                .and_then(|mla| mla.release_tx(&tx_id).err())
+                .map(|e| format!("{:?}", e));
+
+            let Ok(mut receipt) = deliver_res else {
+                return serde_json::json!({"jsonrpc":"2.0","ok":false,"outcome":"NotDelivered","error":"kernel_error"});
+            };
+            let seq = state.tx_gen.load(Ordering::SeqCst);
+            receipt.seq = seq;
+
+            if receipt.outcome == DeliveryOutcome::Delivered {
+                if let Ok(mut m) = state.last_seq.lock() {
+                    let key = (dparams.to.clone(), dparams.conv.clone());
+                    if !m.contains_key(&key) && m.len() >= MAX_TRACKED_CONVS {
+                        if let Some(oldest) = m.keys().next().cloned() {
+                            m.remove(&oldest);
+                        }
+                    }
+                    m.insert(key, seq);
+                }
+            }
+
+            #[cfg(unix)]
+            let cp_state = state.checkpoint_worker.as_ref().map(|worker| {
+                match worker.submit(receipt.to_progress_marker(Direction::Outbound)) {
+                    CheckpointNotice::Queued { .. } => "queued".to_string(),
+                    CheckpointNotice::QueueFullDropped { .. } => "queue_full_dropped".to_string(),
+                    CheckpointNotice::Unavailable { .. } => "unavailable".to_string(),
+                    _ => "other".to_string(),
+                }
+            });
+            #[cfg(not(unix))]
+            let cp_state: Option<String> = None;
+
+            serde_json::to_value(DeliveryReply {
+                jsonrpc: "2.0".into(),
+                ok: receipt.outcome == DeliveryOutcome::Delivered,
+                outcome: receipt.outcome,
+                frame_len: frame.len(),
+                seq,
+                error: None,
+                staging_release_error: release_err,
+                checkpoint_state: cp_state,
+            })
+            .unwrap()
+        }
+        _ => serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"unknown_method"}),
+    }
+}
+
 pub fn run_product_server<P: LangTmpfsPort + 'static>(
     cfg: ProductServerConfig,
     staging: Option<Arc<MlaStaging<P>>>,
@@ -245,8 +593,9 @@ pub fn run_product_server<P: LangTmpfsPort + 'static>(
     let listener = TcpListener::bind(cfg.bind_addr)?;
     let bound = listener.local_addr()?;
     println!(
-        "cosm-relay listening on {} (LAN profile, mla_enabled={})",
+        "cosm-relay listening on {} (LAN profile, mcp_endpoint={}, mla_enabled={})",
         bound,
+        cfg.mcp_endpoint,
         staging.is_some()
     );
 
@@ -270,21 +619,31 @@ pub fn run_product_server<P: LangTmpfsPort + 'static>(
         })
         .collect();
 
-    let presence = Arc::new(Mutex::new(PresenceRegistry::new()));
-    let routes = Arc::new(Mutex::new(static_routes));
-    let mailboxes: Arc<Mutex<BTreeMap<String, Vec<PresenceNotification>>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
-    let last_seq: Arc<Mutex<BTreeMap<(String, String), u64>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
+    let state = Arc::new(RelaySharedState {
+        presence: Mutex::new(PresenceRegistry::new()),
+        routes: Mutex::new(static_routes),
+        mailboxes: Mutex::new(BTreeMap::new()),
+        last_seq: Mutex::new(BTreeMap::new()),
+        kernel: Mutex::new(DeliveryKernel::new(cfg.max_in_flight_bytes)),
+        gate: cfg.gate,
+        tx_gen: AtomicU64::new(1),
+        session_gen: AtomicU64::new(1),
+        boot_epoch,
+        staging,
+        #[cfg(unix)]
+        checkpoint_worker,
+        forward_timeout: cfg.forward_timeout,
+        mcp_endpoint: cfg.mcp_endpoint,
+        mcp_public_url: cfg.mcp_public_url,
+        mcp_sessions: Mutex::new(BTreeMap::new()),
+    });
+
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let kernel = Arc::new(Mutex::new(DeliveryKernel::new(cfg.max_in_flight_bytes)));
-    let tx_gen = Arc::new(AtomicU64::new(1));
-    let session_gen = Arc::new(AtomicU64::new(1));
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else { continue };
         let Ok(peer) = stream.peer_addr() else { continue };
-        if !cfg.gate.allow_peer(peer.ip()) {
+        if !state.gate.allow_peer(peer.ip()) {
             let _ = stream.write_all(
                 b"{\"jsonrpc\":\"2.0\",\"ok\":false,\"error\":\"gate_denied\"}\n",
             );
@@ -299,31 +658,35 @@ pub fn run_product_server<P: LangTmpfsPort + 'static>(
             continue;
         }
 
-        let session_id = format!("sess-{}", session_gen.fetch_add(1, Ordering::SeqCst));
-        let pres_cl = Arc::clone(&presence);
-        let routes_cl = Arc::clone(&routes);
-        let mb_cl = Arc::clone(&mailboxes);
-        let seq_map_cl = Arc::clone(&last_seq);
+        let state_cl = Arc::clone(&state);
         let active_cl = Arc::clone(&active_conns);
-        let kernel_cl = Arc::clone(&kernel);
-        let gate_cl = Arc::clone(&cfg.gate);
-        let tx_cl = Arc::clone(&tx_gen);
-        let staging_cl = staging.clone();
-        #[cfg(unix)]
-        let cp_cl = checkpoint_worker.clone();
-        let fwd_timeout = cfg.forward_timeout;
 
         std::thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+            // Peek first byte to demultiplex Streamable HTTP MCP vs TCP JSON-RPC 2.0 lines
+            let mut first = [0u8; 1];
+            match stream.peek(&mut first) {
+                Ok(1) if is_http_prefix(&first) => {
+                    handle_mcp_http_connection(stream, state_cl);
+                    active_cl.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                Ok(0) | Err(_) => {
+                    active_cl.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                _ => {}
+            }
+
+            let session_id = state_cl.next_session_id("tcp");
             let subj_slot = Arc::new(Mutex::new(None::<String>));
             let _guard = SessionGuard {
-                presence: Arc::clone(&pres_cl),
-                routes: Arc::clone(&routes_cl),
-                notices: Arc::clone(&mb_cl),
+                state: Arc::clone(&state_cl),
                 session_id: session_id.clone(),
                 subject_id: Arc::clone(&subj_slot),
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
             let Ok(reader_stream) = stream.try_clone() else {
                 active_cl.fetch_sub(1, Ordering::SeqCst);
@@ -354,348 +717,13 @@ pub fn run_product_server<P: LangTmpfsPort + 'static>(
                     continue;
                 };
 
-                let reply_json: serde_json::Value = match req.method.as_str() {
-                    "relay/register" => {
-                        let subj = req
-                            .params
-                            .get("subject_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if subj.is_empty() {
-                            serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"missing_subject_id"})
-                        } else {
-                            // Dynamic route registration: apply LAN gate and forbid overwriting
-                            // static routes or routes owned by another session.
-                            let mut route_err: Option<&'static str> = None;
-                            if let Some(ep) = req.params.get("endpoint").and_then(|v| v.as_str()) {
-                                match ep.parse::<SocketAddr>() {
-                                    Ok(addr) => {
-                                        if !gate_cl.allow_peer(addr.ip()) {
-                                            route_err = Some("route_gate_denied");
-                                        } else if let Ok(mut rm) = routes_cl.lock() {
-                                            if let Some(existing) = rm.get(&subj) {
-                                                if existing.is_static
-                                                    || existing.owner_session.as_deref()
-                                                        != Some(session_id.as_str())
-                                                {
-                                                    route_err = Some("route_conflict");
-                                                } else {
-                                                    rm.insert(
-                                                        subj.clone(),
-                                                        RouteEntry {
-                                                            addr,
-                                                            owner_session: Some(session_id.clone()),
-                                                            is_static: false,
-                                                        },
-                                                    );
-                                                }
-                                            } else if rm.len() < MAX_TRACKED_ROUTES {
-                                                rm.insert(
-                                                    subj.clone(),
-                                                    RouteEntry {
-                                                        addr,
-                                                        owner_session: Some(session_id.clone()),
-                                                        is_static: false,
-                                                    },
-                                                );
-                                            } else {
-                                                route_err = Some("route_table_full");
-                                            }
-                                        }
-                                    }
-                                    Err(_) => route_err = Some("invalid_endpoint"),
-                                }
-                            }
-                            if let Some(err) = route_err {
-                                serde_json::json!({"jsonrpc":"2.0","ok":false,"error":err})
-                            } else {
-                                let nick = req
-                                    .params
-                                    .get("nickname")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-                                let op_label = req
-                                    .params
-                                    .get("operator_label")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-                                if let Ok(mut sl) = subj_slot.lock() {
-                                    *sl = Some(subj.clone());
-                                }
-                                let identity = SubjectIdentity::SelfDeclared(subj);
-                                let (notices, eff_nick, snap) = pres_cl
-                                    .lock()
-                                    .map(|mut p| {
-                                        let n = p.connect(
-                                            session_id.clone(),
-                                            &identity,
-                                            nick,
-                                            op_label,
-                                        );
-                                        let en = p.effective_nickname(&session_id);
-                                        let s = p.snapshot();
-                                        (n, en, s)
-                                    })
-                                    .unwrap_or_default();
-                                deliver_notice_to_mailboxes(&mb_cl, &notices);
-                                serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "ok": true,
-                                    "session_id": session_id,
-                                    "verified": false,
-                                    "nickname": eff_nick,
-                                    "notices": notices,
-                                    "presence": snap,
-                                })
-                            }
-                        }
-                    }
-                    "relay/nickname" => {
-                        let nick = req
-                            .params
-                            .get("nickname")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        let (notices, eff_nick) = pres_cl
-                            .lock()
-                            .map(|mut p| {
-                                let n = p.update_nickname(&session_id, nick, None);
-                                let en = p.effective_nickname(&session_id);
-                                (n, en)
-                            })
-                            .unwrap_or_default();
-                        deliver_notice_to_mailboxes(&mb_cl, &notices);
-                        serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "ok": true,
-                            "nickname": eff_nick,
-                            "notices": notices,
-                        })
-                    }
-                    "relay/poll_notices" => {
-                        let subj_opt = subj_slot.lock().ok().and_then(|g| g.clone());
-                        let my_notices = subj_opt
-                            .and_then(|s| mb_cl.lock().ok().and_then(|mut mb| mb.remove(&s)))
-                            .unwrap_or_default();
-                        serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "ok": true,
-                            "notices": my_notices,
-                        })
-                    }
-                    "relay/sync" => {
-                        let dest = req
-                            .params
-                            .get("to")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let conv = req
-                            .params
-                            .get("conv")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let peer_known = req
-                            .params
-                            .get("peer_known_seq")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let remembered = seq_map_cl
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&(dest.to_string(), conv.to_string())).copied());
-                        let suggested = match remembered {
-                            Some(r) => peer_known.min(r).saturating_add(1),
-                            None => peer_known.saturating_add(1),
-                        };
-                        serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "ok": true,
-                            "conv": conv,
-                            "peer_known_seq": peer_known,
-                            "relay_remembered_seq": remembered,
-                            "suggested_resume_seq": suggested,
-                            "auto_resend": false,
-                        })
-                    }
-                    "relay/status" => {
-                        let snap = pres_cl.lock().map(|p| p.snapshot()).unwrap_or_default();
-                        let cur_inflight =
-                            kernel_cl.lock().map(|k| k.in_flight_bytes()).unwrap_or(0);
-                        let route_count = routes_cl.lock().map(|r| r.len()).unwrap_or(0);
-                        let mla_status = staging_cl.as_ref().map(|s| {
-                            let st = s.status();
-                            serde_json::json!({
-                                "capacity_bytes": st.capacity_bytes,
-                                "used_bytes": st.used_bytes,
-                                "allocation_count": st.allocation_count,
-                                "is_tmpfs": st.is_tmpfs,
-                            })
-                        });
-                        #[cfg(unix)]
-                        let cp_stats = cp_cl.as_ref().map(|w| w.stats());
-                        #[cfg(not(unix))]
-                        let cp_stats: Option<()> = None;
-                        serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "ok": true,
-                            "presence": snap,
-                            "routes": route_count,
-                            "in_flight_bytes": cur_inflight,
-                            "mla": mla_status,
-                            "checkpoint": cp_stats,
-                        })
-                    }
-                    "relay/deliver" => {
-                        let parsed: Result<DeliveryParams, _> =
-                            serde_json::from_value(req.params.clone());
-                        let Ok(params) = parsed else {
-                            let _ = stream.write_all(
-                                b"{\"jsonrpc\":\"2.0\",\"ok\":false,\"outcome\":\"NotDelivered\",\"error\":\"bad_params\"}\n",
-                            );
-                            continue;
-                        };
-                        let Ok(frame) = decode_b64(&params.frame_base64) else {
-                            let _ = stream.write_all(
-                                b"{\"jsonrpc\":\"2.0\",\"ok\":false,\"outcome\":\"NotDelivered\",\"error\":\"bad_base64\"}\n",
-                            );
-                            continue;
-                        };
-                        if validate_langp_frame(&frame).is_err() {
-                            let _ = stream.write_all(
-                                b"{\"jsonrpc\":\"2.0\",\"ok\":false,\"outcome\":\"NotDelivered\",\"error\":\"invalid_langp_frame\"}\n",
-                            );
-                            continue;
-                        }
-
-                        let dest_addr = routes_cl
-                            .lock()
-                            .ok()
-                            .and_then(|rm| rm.get(&params.to).map(|e| e.addr));
-                        let Some(target_addr) = dest_addr else {
-                            let rep = DeliveryReply {
-                                jsonrpc: "2.0".into(),
-                                ok: false,
-                                outcome: DeliveryOutcome::NotDelivered,
-                                frame_len: frame.len(),
-                                seq: 0,
-                                error: Some("unknown_destination".into()),
-                                staging_release_error: None,
-                                checkpoint_state: None,
-                            };
-                            if let Ok(mut b) = serde_json::to_vec(&rep) {
-                                b.push(b'\n');
-                                let _ = stream.write_all(&b);
-                            }
-                            continue;
-                        };
-
-                        let tx_id = format!(
-                            "tx-{:x}-{}",
-                            boot_epoch,
-                            tx_cl.fetch_add(1, Ordering::SeqCst)
-                        );
-                        if let Some(ref mla) = staging_cl {
-                            if let Err(err) = mla.stage_tx(&tx_id, &frame) {
-                                let rep = DeliveryReply {
-                                    jsonrpc: "2.0".into(),
-                                    ok: false,
-                                    outcome: DeliveryOutcome::NotDelivered,
-                                    frame_len: frame.len(),
-                                    seq: 0,
-                                    error: Some(format!("mla_stage_error:{:?}", err)),
-                                    staging_release_error: None,
-                                    checkpoint_state: None,
-                                };
-                                if let Ok(mut b) = serde_json::to_vec(&rep) {
-                                    b.push(b'\n');
-                                    let _ = stream.write_all(&b);
-                                }
-                                continue;
-                            }
-                        }
-
-                        // Unified path: use DeliveryKernel::deliver_once (lock released before network I/O?
-                        // Deliver using kernel accounting without holding lock across TCP I/O).
-                        let deliver_res = {
-                            let mut k = DeliveryKernel::new(usize::MAX);
-                            k.deliver_once(
-                                &params.conv,
-                                &params.msg,
-                                &params.from,
-                                &params.to,
-                                &frame,
-                                |_to, f| {
-                                    send_frame_tcp(
-                                        target_addr,
-                                        &params.conv,
-                                        &params.msg,
-                                        &params.from,
-                                        &params.to,
-                                        f,
-                                        fwd_timeout,
-                                    )
-                                },
-                            )
-                        };
-
-                        let release_err = staging_cl
-                            .as_ref()
-                            .and_then(|mla| mla.release_tx(&tx_id).err())
-                            .map(|e| format!("{:?}", e));
-
-                        let Ok(mut receipt) = deliver_res else {
-                            let _ = stream.write_all(
-                                b"{\"jsonrpc\":\"2.0\",\"ok\":false,\"outcome\":\"NotDelivered\",\"error\":\"kernel_error\"}\n",
-                            );
-                            continue;
-                        };
-                        // Assign server-wide monotonic sequence number on completion
-                        let seq = tx_cl.load(Ordering::SeqCst);
-                        receipt.seq = seq;
-
-                        if receipt.outcome == DeliveryOutcome::Delivered {
-                            if let Ok(mut m) = seq_map_cl.lock() {
-                                let key = (params.to.clone(), params.conv.clone());
-                                if !m.contains_key(&key) && m.len() >= MAX_TRACKED_CONVS {
-                                    if let Some(oldest) = m.keys().next().cloned() {
-                                        m.remove(&oldest);
-                                    }
-                                }
-                                m.insert(key, seq);
-                            }
-                        }
-                        let _ = &kernel_cl;
-
-                        #[cfg(unix)]
-                        let cp_state = cp_cl.as_ref().map(|worker| {
-                            match worker.submit(receipt.to_progress_marker(Direction::Outbound)) {
-                                CheckpointNotice::Queued { .. } => "queued".to_string(),
-                                CheckpointNotice::QueueFullDropped { .. } => {
-                                    "queue_full_dropped".to_string()
-                                }
-                                CheckpointNotice::Unavailable { .. } => "unavailable".to_string(),
-                                _ => "other".to_string(),
-                            }
-                        });
-                        #[cfg(not(unix))]
-                        let cp_state: Option<String> = None;
-
-                        let rep = DeliveryReply {
-                            jsonrpc: "2.0".into(),
-                            ok: receipt.outcome == DeliveryOutcome::Delivered,
-                            outcome: receipt.outcome,
-                            frame_len: frame.len(),
-                            seq,
-                            error: None,
-                            staging_release_error: release_err,
-                            checkpoint_state: cp_state,
-                        };
-                        serde_json::to_value(rep).unwrap()
-                    }
-                    _ => serde_json::json!({"jsonrpc":"2.0","ok":false,"error":"unknown_method"}),
-                };
-
+                let reply_json = dispatch_relay_method(
+                    &state_cl,
+                    &session_id,
+                    &subj_slot,
+                    &req.method,
+                    &req.params,
+                );
                 if let Ok(mut b) = serde_json::to_vec(&reply_json) {
                     b.push(b'\n');
                     if stream.write_all(&b).is_err() {

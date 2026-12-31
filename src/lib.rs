@@ -7,6 +7,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod core;
 pub mod gate;
+pub mod mcp_http;
 pub mod presence;
 pub mod runtime;
 pub mod staging;

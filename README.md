@@ -22,7 +22,8 @@ LAN 内の他端末・他 AI・他プロセスからの接続・配送を通常�
 - `src/presence.rs`: 揮発性人数把握（主体数/接続数分離、切断時即解放）・呼称優先順位（1.本人希望 2.人間側表示設定 3.識別用暫定表示）・重複通知
 - `src/staging.rs`: MLA `LangTmpfsContract` 接続（処理中トランザクションのみ保持、配送後即解放）
 - `src/checkpoint.rs`: `COSM-CLEAR` (`89ee1e9`) Linux UDS 最小進行記録（ロック分離、本文・資格・呼称の強制永続化なし、有界キュー、サービス資格認証＋`<REDACTED>`）
-- `src/transport.rs`: 双方向 TCP JSON-RPC 2.0 / LangP トランスポート（静的/動的経路分離、呼称メールボックス `relay/poll_notices`、再接続認識照合 `relay/sync`）
+- `src/mcp_http.rs`: Streamable HTTP MCP サーバ（MCP `2025-03-26`, `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `DELETE`、JSON の `mcp.endpoint` で厳密ルーティング）
+- `src/transport.rs`: 共通ディスパッチャ (`dispatch_relay_method`) による Streamable HTTP MCP・TCP JSON-RPC 2.0 の一本化（同一ポート `0.0.0.0:18100` 自動判別）
 - `src/runtime.rs`: 統合ランタイム・再接続認識照合支援（自動再送・巻き戻しなし）
 - `src/main.rs`: CLI エントリポイント（`--config <PATH>` 対応）
 
@@ -56,11 +57,11 @@ cargo build --release --offline --features mla-tmpfs-core
 | `profile` | `"lan"` | 接続プロファイル（`"lan"` のみ実装済み。異常時は自動降格せず終了コード 2） |
 | `listen_addr` | `"0.0.0.0"` | 待受 IP アドレス（ループバック限定は既定にしない） |
 | `listen_port` | `18100` | 待受ポート（競合時は別ポートへ自動変更せず終了コード 1） |
-| `mcp.url` | `"http://0.0.0.0:18100"` | MCP 接続 URL |
-| `mcp.endpoint` | `"/mcp"` | MCP エンドポイント（先頭 `/` 必須） |
-| `mla.url` | `"http://0.0.0.0:18000"` | MLA 接続 URL |
-| `mla.root` | `"/dev/shm/cosm-relay-mla"` | MLA tmpfs 作業領域パス（未設定は `null`） |
-| `mla.capacity_bytes` | `67108864` | MLA tmpfs 上限容量（bytes） |
+| `mcp.url` | `"http://0.0.0.0:18100"` | **案内・表示用**（外部クライアント向け公開案内 URL。実待受は `listen_addr:listen_port` で決定） |
+| `mcp.endpoint` | `"/mcp"` | **実動作反映**（Streamable HTTP MCP の厳密待受パス。不一致パスは `404`） |
+| `mla.url` | `"http://0.0.0.0:18000"` | **案内・表示用**（MLA HTTP サービス参照 URL。Relay 処理中一時領域は `LangTmpfs` 契約の `mla.root` を使用し HTTP とは混同しない） |
+| `mla.root` | `"/dev/shm/cosm-relay-mla"` | **実動作反映**（MLA `LangTmpfs` 作業領域パス。未設定は `null`） |
+| `mla.capacity_bytes` | `67108864` | **実動作反映**（MLA `LangTmpfs` 上限容量・bytes） |
 | `clear.socket` | `null` | CLEAR UDS ソケットパス（3項目すべて指定かすべて `null`） |
 | `clear.service_uid` | `null` | CLEAR サービス資格 UID |
 | `clear.credential_file` | `null` | CLEAR サービス資格ファイルパス（**平文資格情報の JSON 直書き禁止**） |

@@ -150,13 +150,15 @@ fn main() {
             });
 
             eprintln!(
-                "cosm-relay starting: profile={} listen={} mcp_url={}{} mla_url={} clear_configured={}",
+                "cosm-relay starting: profile={} listen={} mcp_endpoint={} mla_root={:?} clear_configured={} [info-only: mcp_url={}{} mla_url={}]",
                 cfg.profile,
                 listen_addr,
+                cfg.mcp.endpoint,
+                cfg.mla.root,
+                cfg.clear.socket.is_some(),
                 cfg.mcp.url,
                 cfg.mcp.endpoint,
-                cfg.mla.url,
-                cfg.clear.socket.is_some()
+                cfg.mla.url
             );
 
             // Wire real CLEAR background checkpoint worker if configured.
@@ -192,6 +194,8 @@ fn main() {
                 max_conns: cfg.limits.max_conns,
                 max_in_flight_bytes: cfg.limits.max_in_flight_bytes,
                 forward_timeout: Duration::from_millis(cfg.forward_timeout_ms),
+                mcp_endpoint: cfg.mcp.endpoint.clone(),
+                mcp_public_url: format!("{}{}", cfg.mcp.url, cfg.mcp.endpoint),
             };
 
             #[cfg(feature = "mla-tmpfs-core")]

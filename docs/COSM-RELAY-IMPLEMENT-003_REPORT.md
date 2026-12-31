@@ -95,3 +95,36 @@
 - **実環境制約の明示**:
   - 非ループバック LAN IP (`192.168.234.7`) 経由の待受・配送は確認済み。**物理的に別の第2 LAN端末**からの接続確認は本セッションが単一ホスト環境のため未実施。
   - MLA / CLEAR 本体の既存設定は無改変。
+
+
+---
+
+## 5. 本体実装継続（Streamable HTTP MCP サーバ完成）
+
+- **BASE_COMMIT**: `e4516588dd8746ff4f92374ca093ff5dc9a79f4d`
+- **追加・更新ファイル**:
+  - `src/mcp_http.rs`: MCP `2025-03-26` Streamable HTTP サーバ（`initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call` / `DELETE` / `OPTIONS` / `GET -> 405`）。ヘッダ上限 16 KiB、本文上限 128 KiB、`Mcp-Session-Id` 管理、`mcp.endpoint` 厳密照合（不一致は `404`）。
+  - `src/transport.rs`: `RelaySharedState` と `dispatch_relay_method` を抽出し、Streamable HTTP MCP `tools/call` と既存 TCP JSON-RPC 2.0 を単一経路へ完全一本化。同一ポート (`0.0.0.0:18100`) 上で先頭バイト peek により HTTP / TCP を自動判別。
+  - `src/lib.rs`, `src/main.rs`: `mcp_http` 公開、`mcp.endpoint` / `mcp_public_url` 配線、起動ログで実使用設定と案内・表示用設定 (`info-only`) を明示区別。
+  - `README.md`: Streamable HTTP MCP 構成および実使用/案内用の区別を明記。
+- **実使用設定と案内・表示用設定の区別**:
+  - **実動作反映**: `listen_addr`, `listen_port`, `mcp.endpoint`（HTTP ルーティング厳密照合）, `mla.root`, `mla.capacity_bytes`（`LangTmpfs` 契約）, `clear.*`, `allow_cidrs`, `static_routes`, `limits.*`, `forward_timeout_ms`。
+  - **案内・表示用 (`info-only`)**: `mcp.url`（外部案内用 URL）, `mla.url`（MLA HTTP 参照案内 URL。Relay 本体は `LangTmpfs` 契約を使用し HTTP と混同しない）。
+- **ビルド・検証結果**:
+  - `cargo clippy --offline --features mla-tmpfs-core --lib --bins -- -D warnings`: **PASS** (`cosm-relay` 警告ゼロ)
+  - `cargo test --offline --features mla-tmpfs-core`: **PASS** (`rev3_1_acceptance` 5/5)
+  - `cargo build --release --offline --features mla-tmpfs-core`: **PASS**
+  - **実 Streamable HTTP MCP クライアント E2E（Release バイナリ、`192.168.234.7:18100`）**:
+    - `PASS[mcp-http-methods]`: `OPTIONS=204`, `GET=405`, `/wrong-endpoint=404`
+    - `PASS[mcp-initialize]`: `protocolVersion="2025-03-26"`, `Mcp-Session-Id` 発行, `notifications/initialized=202`
+    - `PASS[mcp-tools-list]`: `['relay_deliver', 'relay_nickname', 'relay_poll_notices', 'relay_register', 'relay_status', 'relay_sync']`
+    - `PASS[mcp-nickname-notices]`: `alice=1`, `bob=1`（双方到達）
+    - `PASS[mcp-tools-call-deliver]`: `bob` の実 TCP ピア受信器で LangP フレーム byte 完全一致
+    - `PASS[mcp-sync]`: `auto_resend=false`, `relay_remembered_seq=2`, `suggested_resume_seq=1`
+    - `PASS[mcp-status]`: `routes=2`, `mla.is_tmpfs=true`, `mla.allocation_count=0`, `used_bytes=0`, `mcp_endpoint="/mcp"`
+    - `PASS[tcp-coexistence]`: 同一ポート `18100` で既存 TCP JSON-RPC 2.0 互換動作
+    - `PASS[mcp-delete-cleanup]`: `DELETE /mcp` で `alice` の動的経路を即解放 (`routes=1`)
+    - `PASS[json-endpoint-live]`: JSON 編集のみ（再コンパイルなし）で `mcp.endpoint="/custom-mcp"` → `/mcp=404`, `/custom-mcp=200`
+- **後続運用確認・対象外**:
+  - 物理的に別の第2 LAN 端末からの接続確認は後続の運用確認（今回の完了阻害要因ではない）。
+  - CLEAR / MLA / CSE-Guard 本体は無改変。
