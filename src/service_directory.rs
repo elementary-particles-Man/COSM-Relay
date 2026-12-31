@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::config::ServiceDirectoryConfig;
 
@@ -153,11 +154,9 @@ fn validate_service_url(
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
         return Err("invalid_url");
     }
-    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
-        return Err("invalid_url_scheme");
-    };
-    let scheme = scheme_raw.to_ascii_lowercase();
-    if !allowed_schemes.iter().any(|s| s.eq_ignore_ascii_case(&scheme)) {
+    let parsed = Url::parse(trimmed).map_err(|_| "invalid_url")?;
+    let scheme = parsed.scheme();
+    if !allowed_schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
         return Err("url_scheme_not_allowed");
     }
     if scope == EndpointScope::PublicHttps && scheme != "https" {
@@ -166,19 +165,19 @@ fn validate_service_url(
     if scheme != "http" && scheme != "https" {
         return Err("url_scheme_not_allowed");
     }
-    let authority = rest.split('/').next().unwrap_or(rest);
-    if authority.is_empty() {
+    if !parsed.has_host() || parsed.host_str().is_none_or(|h| h.is_empty()) {
         return Err("invalid_url_host");
     }
     // Reject embedded userinfo (e.g. https://user:pass@host)
-    if authority.contains('@') {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("url_userinfo_forbidden");
     }
     // Initial contract forbids query strings and fragments entirely.
-    if trimmed.contains('?') {
+    // Also reject raw trailing '?' or '#' which produce empty Some("").
+    if parsed.query().is_some() || trimmed.contains('?') {
         return Err("url_query_forbidden");
     }
-    if trimmed.contains('#') {
+    if parsed.fragment().is_some() || trimmed.contains('#') {
         return Err("url_fragment_forbidden");
     }
     Ok(())
@@ -547,11 +546,24 @@ impl ServiceDirectory {
         if !self.enabled {
             return json!({"ok": false, "error": "service_directory_disabled"});
         }
-        let since_gen = params
-            .get("since_generation")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let req_instance = params.get("relay_instance_id").and_then(|v| v.as_str());
+        let Some(req_instance) = params
+            .get("relay_instance_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return json!({
+                "ok": false,
+                "error": "missing_or_invalid_relay_instance_id",
+                "relay_instance_id": self.relay_instance_id
+            });
+        };
+        let Some(since_gen) = params.get("since_generation").and_then(|v| v.as_u64()) else {
+            return json!({
+                "ok": false,
+                "error": "missing_or_invalid_since_generation",
+                "relay_instance_id": self.relay_instance_id
+            });
+        };
         let Ok(inner) = self.inner.lock() else {
             return json!({"ok": false, "error": "directory_lock_failed"});
         };
@@ -561,19 +573,17 @@ impl ServiceDirectory {
             .map(|c| c.relay_generation.saturating_sub(1))
             .unwrap_or(inner.relay_gen);
 
-        if let Some(inst) = req_instance {
-            if inst != self.relay_instance_id {
-                return json!({
-                    "ok": true,
-                    "relay_instance_id": self.relay_instance_id,
-                    "since_generation": since_gen,
-                    "current_relay_generation": inner.relay_gen,
-                    "oldest_available_base_generation": oldest_available_base_generation,
-                    "full_resync_required": true,
-                    "resync_reason": "instance_mismatch",
-                    "changes": []
-                });
-            }
+        if req_instance != self.relay_instance_id {
+            return json!({
+                "ok": true,
+                "relay_instance_id": self.relay_instance_id,
+                "since_generation": since_gen,
+                "current_relay_generation": inner.relay_gen,
+                "oldest_available_base_generation": oldest_available_base_generation,
+                "full_resync_required": true,
+                "resync_reason": "instance_mismatch",
+                "changes": []
+            });
         }
         if since_gen > inner.relay_gen {
             return json!({

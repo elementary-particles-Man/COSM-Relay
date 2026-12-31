@@ -250,7 +250,8 @@ fn mcp_tools_list() -> Value {
                     "properties": {
                         "since_generation": { "type": "integer", "minimum": 0 },
                         "relay_instance_id": { "type": "string" }
-                    }
+                    },
+                    "required": ["relay_instance_id", "since_generation"]
                 }
             }
         ]

@@ -214,6 +214,10 @@
           "type": "integer"
         }
       },
+      "required": [
+        "relay_instance_id",
+        "since_generation"
+      ],
       "type": "object"
     },
     "name": "relay_service_changes"
@@ -442,8 +446,12 @@
 
 ### 5.1 差分取得・全件再取得手順（Chrome アドオン）
 1. 初回起動時は `relay_service_list` でスナップショット（`relay_instance_id`, `relay_generation`, `services`）を取得・保存。
-2. 以降は `relay_service_changes({ "relay_instance_id": saved_inst, "since_generation": saved_gen })` を呼び出す。
+2. 以降は `relay_service_changes({ "relay_instance_id": saved_inst, "since_generation": saved_gen })` を呼び出す（両引数必須。欠落・型不正は拒否される）。
 3. 応答の `full_resync_required == true`（`instance_mismatch` / `generation_evicted` / `future_generation`）の場合は空差分とみなさず、**必ず `relay_service_list` で全件再取得**し、`relay_instance_id` と `relay_generation` を置き換える。
+4. 応答の `full_resync_required == false`（通常差分取得）の場合:
+   - `changes` に含まれる各変更対象（`service_id`, `scope`）について `relay_service_resolve` を呼び出し、最新の所在レコードを取得する。
+   - 取得結果を用いてローカルキャッシュを更新する（`expires_at_unix_ms` や `reachability: "unverified"` も保持する）。
+   - 対象サービスのキャッシュ更新がすべて成功した後にのみ、保持している受理世代（`since_generation`）を応答の `current_relay_generation` へ進める（途中失敗時は世代を進めず次回再取得する）。
 
 ### 5.2 TTL 失効判定手順（Chrome アドオン）
 - TTL 失効は照会時に判定され、Relay の差分世代（`relay_generation`）を進めない。
