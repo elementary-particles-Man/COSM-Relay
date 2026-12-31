@@ -16,6 +16,7 @@ use std::net::{IpAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cosm_langp::{FRAME_HEADER_LEN, F_CONT, F_ENC, F_LAST};
 use serde_json::{json, Value};
 
 use crate::gate::LanGate;
@@ -490,6 +491,45 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                 _ => {}
             }
         }
+    }
+
+    // 2.5. Liveness & LangP capability healthcheck (no auth, no secrets, read-only)
+    if (path == "/health" || path == "/healthz") && (http_method == "GET" || http_method == "HEAD")
+    {
+        #[cfg(unix)]
+        let clear_configured = state.checkpoint_worker.is_some();
+        #[cfg(not(unix))]
+        let clear_configured = false;
+
+        let payload = json!({
+            "ok": true,
+            "service": "cosm-relay",
+            "version": "0.2.0",
+            "profile": "lan",
+            "relay_instance_id": state.service_directory.relay_instance_id(),
+            "mcp_endpoint": state.mcp_endpoint,
+            "mcp_protocol_version": MCP_PROTOCOL_VERSION,
+            "langp": {
+                "version": "phase0",
+                "header_len": FRAME_HEADER_LEN,
+                "wire_format": "TOKEN:u8 | FLAGS:u8 | LEN:u16be | PAYLOAD",
+                "max_frame_bytes": FRAME_HEADER_LEN + (u16::MAX as usize),
+                "flags": {
+                    "F_CONT": F_CONT,
+                    "F_LAST": F_LAST,
+                    "F_ENC": F_ENC
+                }
+            },
+            "service_directory_enabled": state.service_directory.is_enabled(),
+            "mla_tmpfs_enabled": state.staging.is_some(),
+            "clear_configured": clear_configured
+        });
+        if http_method == "HEAD" {
+            write_http_response(&mut stream, "200 OK", Some("application/json"), None, &[], b"");
+        } else {
+            write_jsonrpc_http(&mut stream, "200 OK", None, &payload);
+        }
+        return;
     }
 
     // 3. Enforce configured `mcp.endpoint` strictly
