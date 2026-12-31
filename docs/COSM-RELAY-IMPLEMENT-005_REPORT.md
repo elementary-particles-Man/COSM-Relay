@@ -103,3 +103,24 @@
   - `T10`: JSON 編集による新規サービス追加（再コンパイルなし） / **PASS**
   - `T11`: 解決済み模擬 URL への実 MCP `initialize` / `tools/list` 成立 / **PASS**
   - `T12`: 資格情報非露出・既存機能回帰なし / **PASS**
+
+
+---
+
+## 5. 最終統合追補（Health正式仕様・`CARGO_PKG_VERSION`・`expected_relay_instance_id`必須化）
+
+- **BASE_COMMIT**: `c5facf2f3fae564512b4ea9469c3a05cd327e911`
+- **主な反映**:
+  - `GET`/`HEAD /health` および `/healthz` を正式仕様として維持。バージョンは `env!("CARGO_PKG_VERSION")`（`initialize` 応答含む）。
+  - LangP 仕様情報は `cosm_langp` 正本定数（`FRAME_HEADER_LEN`, `F_CONT`, `F_LAST`, `F_ENC`）を直接参照。正本未提供の仕様公開機構は Lang 開発側への後続要求とし、Relay 独自管理機構は作成しない。
+  - Health 応答に `"reachability_note": "liveness_and_spec_only"` を明示（外部サービスの到達性保証ではない）。
+  - `relay_service_register` / `relay_service_update` で `expected_relay_instance_id` を必須化（欠落・空文字時は `missing_expected_relay_instance_id`、不一致時は `relay_instance_mismatch`）。
+  - `README.md` および `docs/BRG-ECO_SERVICE_DIRECTORY_API_CONTRACT.md` に Health 仕様と必須化契約を反映。
+- **検証結果（Release 実バイナリ、`service_directory.enabled=true`）**:
+  - `cargo clippy --offline --features mla-tmpfs-core --lib --bins -- -D warnings`: **PASS**
+  - `cargo test --offline --features mla-tmpfs-core`: **PASS** (5/5)
+  - `cargo build --release --offline --features mla-tmpfs-core`: **PASS**
+  - `PASS[health-enabled]`: `service_directory_enabled=true`, `version="0.2.0"`, `reachability_note="liveness_and_spec_only"`
+  - `PASS[missing-expected-instance]`: `missing_expected_relay_instance_id`
+  - `PASS[mismatch-expected-instance]`: `relay_instance_mismatch`
+  - `PASS[full-cycle-enabled]`: 必須 `expected_relay_instance_id` 付きで `register`/`update`/`changes` 全成立

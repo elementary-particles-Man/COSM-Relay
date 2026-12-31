@@ -197,7 +197,7 @@ fn mcp_tools_list() -> Value {
                         "instance_label": { "type": "string" },
                         "expected_relay_instance_id": { "type": "string" }
                     },
-                    "required": ["service_id", "url", "principal", "credential", "source_generation"]
+                    "required": ["service_id", "url", "principal", "credential", "source_generation", "expected_relay_instance_id"]
                 }
             },
             {
@@ -219,7 +219,7 @@ fn mcp_tools_list() -> Value {
                         "instance_label": { "type": "string" },
                         "expected_relay_instance_id": { "type": "string" }
                     },
-                    "required": ["service_id", "url", "principal", "credential", "source_generation"]
+                    "required": ["service_id", "url", "principal", "credential", "source_generation", "expected_relay_instance_id"]
                 }
             },
             {
@@ -504,11 +504,12 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
         let payload = json!({
             "ok": true,
             "service": "cosm-relay",
-            "version": "0.2.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "profile": "lan",
             "relay_instance_id": state.service_directory.relay_instance_id(),
             "mcp_endpoint": state.mcp_endpoint,
             "mcp_protocol_version": MCP_PROTOCOL_VERSION,
+            "reachability_note": "liveness_and_spec_only",
             "langp": {
                 "version": "phase0",
                 "header_len": FRAME_HEADER_LEN,
@@ -687,7 +688,7 @@ pub fn handle_mcp_http_connection<P: LangTmpfsPort + 'static>(
                             },
                             "serverInfo": {
                                 "name": "cosm-relay",
-                                "version": "0.2.0"
+                                "version": env!("CARGO_PKG_VERSION")
                             },
                             "instructions": format!(
                                 "COSM-Relay Streamable HTTP MCP endpoint ({}) on LAN profile.",

@@ -78,6 +78,9 @@ cargo build --release --offline --features mla-tmpfs-core
 
 ## 起動・停止・LAN 利用手順
 
+- **ヘルスチェック (`GET`/`HEAD /health`, `/healthz`)**:
+  - 認証不要・読取専用で生存状態、バージョン（`CARGO_PKG_VERSION`）、`relay_instance_id`、`mcp_endpoint`、LangP 正本定数（`cosm_langp`）および各機能有効状態を返します。
+  - **注意**: Health 応答は生存・構成・通信仕様の通知であり、外部サービスの到達性保証ではありません（`reachability_note: "liveness_and_spec_only"`）。
 - **起動**:
   ```bash
   ./target/release/cosm-relay serve --config config/cosm-relay.json

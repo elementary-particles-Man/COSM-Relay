@@ -2,7 +2,40 @@
 
 - **対象要求**: `BRG-ECO-RELAY-REQ-001` (`COSM-RELAY-IMPLEMENT-005 最終追補`)
 - **MCP エンドポイント**: `http://<LAN_IP>:18100/mcp`（Streamable HTTP, MCP `2025-03-26`）
+- **ヘルスチェック**: `GET`/`HEAD http://<LAN_IP>:18100/health` または `/healthz`（認証不要・読取専用）
 - **管理原則**: 揮発性・有界、LAN性善説維持、独自永続DBなし、`Registered` != `Reachable` (`reachability: "unverified"`)
+
+---
+
+## 0. ヘルスチェック仕様（`GET`/`HEAD /health`, `/healthz`）
+
+- Relay 自身のバージョンは `CARGO_PKG_VERSION` から取得します。
+- LangP 仕様情報は `cosm_langp` 正本定数（`FRAME_HEADER_LEN`, `F_CONT`, `F_LAST`, `F_ENC`）を参照します。正本に存在しない仕様公開機構は Lang 開発側への後続要求とし、Relay 独自の仕様管理機構は作成しません。
+- Health 応答は生存・構成・通信仕様の通知であり、**外部サービスの到達性保証ではありません**（`reachability_note: "liveness_and_spec_only"`）。
+
+実取得例（`service_directory.enabled = true`）:
+```json
+{
+  "clear_configured": false,
+  "langp": {
+    "flags": { "F_CONT": 128, "F_ENC": 1, "F_LAST": 64 },
+    "header_len": 4,
+    "max_frame_bytes": 65539,
+    "version": "phase0",
+    "wire_format": "TOKEN:u8 | FLAGS:u8 | LEN:u16be | PAYLOAD"
+  },
+  "mcp_endpoint": "/mcp",
+  "mcp_protocol_version": "2025-03-26",
+  "mla_tmpfs_enabled": true,
+  "ok": true,
+  "profile": "lan",
+  "reachability_note": "liveness_and_spec_only",
+  "relay_instance_id": "relay-1099205-18f66e9fcd07f8dc",
+  "service": "cosm-relay",
+  "service_directory_enabled": true,
+  "version": "0.2.0"
+}
+```
 
 ---
 
@@ -72,7 +105,8 @@
         "url",
         "principal",
         "credential",
-        "source_generation"
+        "source_generation",
+        "expected_relay_instance_id"
       ],
       "type": "object"
     },
@@ -131,7 +165,8 @@
         "url",
         "principal",
         "credential",
-        "source_generation"
+        "source_generation",
+        "expected_relay_instance_id"
       ],
       "type": "object"
     },
@@ -369,7 +404,16 @@
 }
 ```
 
-### 4.3 旧インスタンス向け遅延登録通知 (`relay_instance_mismatch`)
+### 4.3 旧インスタンス向け／欠落の登録通知 (`relay_instance_mismatch` / `missing_expected_relay_instance_id`)
+- `expected_relay_instance_id` は `relay_service_register` / `relay_service_update` の**必須引数**です。
+- 欠落または空文字の場合:
+```json
+{
+  "error": "missing_expected_relay_instance_id",
+  "ok": false,
+  "relay_instance_id": "relay-1099205-18f66e9fcd07f8dc"
+}
+```
 ```json
 {
   "error": "relay_instance_mismatch",

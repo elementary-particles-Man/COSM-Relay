@@ -274,17 +274,23 @@ impl ServiceDirectory {
         if !self.enabled {
             return json!({"ok": false, "error": "service_directory_disabled"});
         }
-        if let Some(expected_inst) = params
+        let Some(expected_inst) = params
             .get("expected_relay_instance_id")
             .and_then(|v| v.as_str())
-        {
-            if expected_inst != self.relay_instance_id {
-                return json!({
-                    "ok": false,
-                    "error": "relay_instance_mismatch",
-                    "relay_instance_id": self.relay_instance_id
-                });
-            }
+            .filter(|s| !s.is_empty())
+        else {
+            return json!({
+                "ok": false,
+                "error": "missing_expected_relay_instance_id",
+                "relay_instance_id": self.relay_instance_id
+            });
+        };
+        if expected_inst != self.relay_instance_id {
+            return json!({
+                "ok": false,
+                "error": "relay_instance_mismatch",
+                "relay_instance_id": self.relay_instance_id
+            });
         }
         let service_id = params
             .get("service_id")
