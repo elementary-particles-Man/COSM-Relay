@@ -38,6 +38,7 @@ struct SessionEntry {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PresenceSnapshot {
     pub subject_count: usize,
+    pub verified_subject_count: usize,
     pub connection_count: usize,
 }
 
@@ -64,25 +65,46 @@ impl PresenceRegistry {
             .values()
             .map(|s| s.subject_id.as_str())
             .collect();
+        // Do not equate unverified self-declared IDs with verified distinct subjects.
+        let verified_subjects: BTreeSet<&str> = self
+            .sessions
+            .values()
+            .filter(|s| s.verified)
+            .map(|s| s.subject_id.as_str())
+            .collect();
         PresenceSnapshot {
             subject_count: subjects.len(),
+            verified_subject_count: verified_subjects.len(),
             connection_count: self.sessions.len(),
         }
+    }
+
+    /// Escape control characters so display labels cannot inject terminal/UI sequences.
+    pub fn sanitize_display(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            if ch.is_control() {
+                out.extend(ch.escape_default());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     }
 
     /// Resolve effective display nickname following the strict priority order.
     fn resolve_nickname(entry: &SessionEntry) -> String {
         if let Some(ref nick) = entry.self_nickname {
             if !nick.trim().is_empty() {
-                return nick.clone();
+                return Self::sanitize_display(nick);
             }
         }
         if let Some(ref op) = entry.operator_label {
             if !op.trim().is_empty() {
-                return op.clone();
+                return Self::sanitize_display(op);
             }
         }
-        entry.subject_id.clone()
+        Self::sanitize_display(&entry.subject_id)
     }
 
     /// Register or update a session connection.

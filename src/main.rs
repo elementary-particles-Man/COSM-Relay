@@ -24,6 +24,14 @@ fn main() {
 
     match args[0].as_str() {
         "serve" => {
+            let profile = arg_value(&args, "--profile").unwrap_or_else(|| "lan".into());
+            if profile != "lan" {
+                eprintln!(
+                    "profile '{}' is not implemented (no automatic downgrade to lan)",
+                    profile
+                );
+                std::process::exit(2);
+            }
             let listen_s = arg_value(&args, "--listen").unwrap_or_else(|| "127.0.0.1:18400".into());
             let listen_addr: SocketAddr = listen_s.parse().unwrap_or_else(|e| {
                 eprintln!("invalid --listen address: {}", e);

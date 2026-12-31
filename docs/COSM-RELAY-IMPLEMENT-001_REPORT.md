@@ -44,6 +44,12 @@
 
 ## 3. 未成立事項・今回の完成条件外
 
-- **基本設計書 Rev.3.1 / 詳細設計書 Rev.3.1 独立原本ファイル**: ローカル未配置のため、保全済み `docs/COSM-Relay_基本設計書_Rev3.md` および指令本文の確定仕様に準拠して実装。
+- **設計正本（配置・SHA-256 照合済み）**:
+  - `docs/COSM-Relay_基本設計書_Rev3.1.md`（SHA-256 `a8902cd0a44335836904c55f4df973dec36b83a88c5e5480c053ed832fd25fe6`）
+  - `docs/COSM-Relay_詳細設計書_Rev3.1.md`（SHA-256 `4d35b04b5e9fdaf93e2a119b63e021c0e598b99f8154a0ff769698416063ea49`）
+- **正本追補反映済み**:
+  - `--profile wan` 起動拒否（LAN への自動降格なし、exit 2）
+  - `PresenceRegistry::sanitize_display` による呼称制御文字エスケープ
+  - `PresenceSnapshot::verified_subject_count` による認証済み主体数と自己申告主体数の分離
 - **今回の完成条件外（後続）**: WAN ゼロトラスト製品実装、Windows ネイティブ対応、CLEAR 追加開発、SSD 内部ライトバッファ制御、物理電源断試験。
 - **MLA 登録・Verify**: 環境内接続不可のため ADMIN 側登録用に報告書・設計資料パスと SHA-256 を添付する。
