@@ -43,3 +43,20 @@
 | T13 | 並行 `recv` / `ACK` 状態整合・二重解放ゼロ | **PASS** |
 | T14 | Relay 再起動後の喪失状態報告 (`NotFound`, `body_retained: false`) | **PASS** |
 | T15 | 点呼・入退室・既存機能回帰なし | **PASS** |
+
+
+---
+
+## 3. IMPLEMENT-007-A 局所是正（BASE: `279f6dfb24d143b01ac676f74779f561e8dc2f72`）
+
+- **1. TCP 配送契約**: `src/transport.rs` の TCP `deliver_once` 後処理を是正し、`DeliveryOutcome::Unknown`（ACK喪失・応答喪失・通信断）では `mla.release_tx(&tx_id)` を呼ばずに原文を MLA tmpfs に保持。`FinishedTxLedger.uncommitted_tcp` に `DeliveryTxState::Unknown` で記録し、`relay/tx_status` 照合・`relay/expire` 明示失効に対応。
+- **2. ACK コミットの原子性**: `relay/ack`・`relay/expire`・`relay/tx_status` をすべて固定ロック順序 (`mcp_inboxes` → `finished_tx`) の同時保持下へ統一し、キュー削除と台帳登録の間の状態消失窓（`NotFound` 露出）を解消。
+- **3. 解放結果の正確性**: `FinishedTxMeta` に `released: bool` と `release_error: Option<String>` を追加し、重複 ACK (`idempotent: true`) および `relay/tx_status` で実際の解放結果と `body_retained: !released` を正確に返却（解放失敗時に `released: true` と誤報しない）。
+- **追加検証（Release 実バイナリ）**:
+  - `cargo clippy --offline --features mla-tmpfs-core --lib --bins -- -D warnings`: **PASS**
+  - `cargo test --offline --features mla-tmpfs-core`: **PASS** (5/5)
+  - `cargo build --release --offline --features mla-tmpfs-core`: **PASS**
+  - `PASS[1+2 tcp-ack-lost+reconcile+expire]`: `Unknown` 原文保持 (`1 -> 0`)・`tx_status` 照合・明示失効成立
+  - `PASS[3+4 atomic-ack+parallel-dup-ack]`: `NotFound` 窓ゼロ、1 commit + 5 idempotent
+  - `PASS[5 ack-vs-expire]`: 単一終端状態 (`Expired`)・`mla_allocs=0`
+  - `PASS[6 release-result-consistency]`: `ack` / 重複 `ack` / `tx_status` 間で `released`・`body_retained`・`staging_release_error` 完全一致（※`LangTmpfs::free` は裏ファイル削除済み時に `Ok` を返す実挙動を確認。実失敗時の `released=false` 伝播経路をコード実装で確認）
